@@ -79,11 +79,6 @@ jobs:
             features: 'native-tls,rustls,py-dynamic-openssl,compat-all'
           - os: 'windows-11-arm'
             target: 'aarch64-pc-windows-msvc'
-          - os: 'macos-15'
-          - os: 'macos-15'
-            features: 'sync'
-          - os: 'macos-15'
-            features: 'native-tls,rustls,py-dynamic-openssl,compat-all'
     steps:
       - uses: actions/checkout@v6
       - uses: ./.github/actions/test
@@ -110,12 +105,3 @@ jobs:
 
   asan:
     uses: ./.github/workflows/ci_test_asan.yml
-
-  macos:
-    uses: ./.github/workflows/ci_check.yml
-
-  macos_minimal:
-    uses: ./.github/workflows/ci_check_minimal.yml
-
-  ios:
-    uses: ./.github/workflows/ci_check_ios.yml

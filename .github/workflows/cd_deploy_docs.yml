@@ -25,9 +25,6 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             artifact-name: docs-windows
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            artifact-name: docs-darwin
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
@@ -76,12 +73,6 @@ jobs:
         with:
           name: docs-windows
           path: public/x86_64-pc-windows-msvc
-
-      - name: Download Darwin docs
-        uses: actions/download-artifact@v4
-        with:
-          name: docs-darwin
-          path: public/aarch64-apple-darwin
 
       - name: Copy index page
         run: |

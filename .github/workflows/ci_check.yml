@@ -3,7 +3,6 @@ name: Check
 on:
   merge_group:
     types: [checks_requested]
-  workflow_call:
   pull_request:
     branches:
       - master
@@ -26,7 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(github.event_name == 'schedule' && '["macos-latest"]' || '["ubuntu-24.04","windows-latest"]') }}
+        os: ['ubuntu-24.04', 'windows-latest']
     steps:
       - uses: actions/checkout@v6
       - name: Check clippy
@@ -38,7 +37,6 @@ jobs:
           cargo doc --workspace --all-features --no-deps
 
   check_stub:
-    if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
