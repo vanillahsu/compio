@@ -65,6 +65,7 @@ fn filter_of(interest: Interest) -> i16 {
 /// one. The tail is boxed to keep [`FdSlot`] small, as it is rarely used.
 #[derive(Debug, Default)]
 struct WaitQueue {
+    registration: Registration,
     head: Option<ErasedKey>,
     #[allow(clippy::box_collection)]
     tail: Option<Box<VecDeque<ErasedKey>>>,
@@ -115,6 +116,28 @@ impl WaitQueue {
     }
 }
 
+/// The registration of an fd and interest in the kernel.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Registration {
+    /// Not registered.
+    #[default]
+    None,
+    /// Registered with `EV_ONESHOT`, and dropped by the kernel once the event
+    /// is delivered.
+    Oneshot,
+    /// Registered with `EV_CLEAR`, and kept until the fd is closed. The kernel
+    /// only reports the data received after the last event.
+    Edge {
+        /// The id of the socket it is registered for, or 0 if it is unknown.
+        /// The fd is closed and reused if the id is changed.
+        owner: u64,
+        /// Whether there will be an event if there is any data. It is false
+        /// after an event, until the socket is seen empty. The fd should be
+        /// registered again if it is false, and the kernel will check it.
+        fresh: bool,
+    },
+}
+
 #[derive(Debug, Default)]
 struct FdSlot {
     read: WaitQueue,
@@ -139,8 +162,11 @@ impl FdSlot {
 /// - Eliminates per-call heap allocation in `submit_changes()`.
 /// - Registers interests with `EV_ADD | EV_ONESHOT`. The kernel checks the
 ///   readiness on every registration, and drops it once the event is delivered.
-///   Hence there is no registration state to keep in sync with the kernel, and
-///   an fd without waiters never wakes up the driver.
+///   Hence an fd without waiters never wakes up the driver.
+/// - Registers a socket with a unique id only once to receive from it, with
+///   `EV_ADD | EV_CLEAR`. The id tells whether the fd is reused. It is
+///   registered again only if it may have remaining data. Without waiters, it
+///   wakes up the driver twice at most before the registration is dropped.
 /// - Updates read and write filters independently.
 /// - Batches pending `kevent` registrations into the `wait` syscall so a single
 ///   `kevent()` handles both submission and completion harvesting.
@@ -225,11 +251,34 @@ impl Driver {
     /// Queue a registration. It is submitted by the next [`Driver::poll`] or
     /// [`Driver::flush`].
     #[inline]
-    fn arm(&mut self, fd: RawFd, interest: Interest) {
+    fn arm(&mut self, arg: WaitArg) {
+        let WaitArg {
+            fd,
+            interest,
+            owner,
+        } = arg;
+        let registration = &mut self.slots[fd as usize].queue(interest).registration;
+        // The kernel doesn't change the mode of an existing registration.
+        let edge = match *registration {
+            Registration::Edge {
+                owner: registered,
+                fresh: true,
+            } if owner != 0 && owner == registered => return,
+            Registration::Edge { .. } => true,
+            Registration::Oneshot => false,
+            Registration::None => owner != 0,
+        };
+        let mode = if edge {
+            *registration = Registration::Edge { owner, fresh: true };
+            libc::EV_CLEAR
+        } else {
+            *registration = Registration::Oneshot;
+            libc::EV_ONESHOT
+        };
         self.changes.push(make_kevent(
             fd as libc::uintptr_t,
             filter_of(interest),
-            libc::EV_ADD | libc::EV_ONESHOT,
+            libc::EV_ADD | mode,
             0,
             TAG_ADD as _,
         ));
@@ -263,9 +312,9 @@ impl Driver {
             self.slots.resize_with(idx + 1, FdSlot::default);
         }
         self.slots[idx].queue(arg.interest).push(key, front);
-        // Always register again, even if there are other waiters: the fd may
-        // have been closed and reused since they were queued.
-        self.arm(arg.fd, arg.interest);
+        // Don't skip it if there are other waiters: the fd may have been closed
+        // and reused since they were queued.
+        self.arm(arg);
     }
 
     /// Submit an op to all fds it waits for.
@@ -289,7 +338,11 @@ impl Driver {
             let queue = slot.queue(interest);
             if queue.remove(key) {
                 removed = true;
-                if queue.is_empty() {
+                // Keep the registration if it could be used again.
+                let keep =
+                    matches!(queue.registration, Registration::Edge { owner, .. } if owner != 0);
+                if queue.is_empty() && !keep {
+                    queue.registration = Registration::None;
                     self.disarm(fd, interest);
                 }
             }
@@ -501,6 +554,9 @@ impl Driver {
             _ => return true,
         };
         let code = ev.data as i32;
+        if let Some(slot) = self.slots.get_mut(fd as usize) {
+            slot.queue(interest).registration = Registration::None;
+        }
         if code == libc::EPIPE {
             // The peer of the pipe is closed. The op will find it out.
             self.dispatch_fd_event(fd, interest, None);
@@ -544,16 +600,33 @@ impl Driver {
             return;
         };
         let queue = slot.queue(interest);
+        let mut unused = false;
+        match &mut queue.registration {
+            // Nobody has read the data since the last event if it is false.
+            Registration::Edge { fresh, .. } => unused = !std::mem::replace(fresh, false),
+            // The registration is gone with the event.
+            registration => *registration = Registration::None,
+        }
         let Some(key) = queue.pop() else {
+            if unused {
+                // Don't be woken up by it again.
+                queue.registration = Registration::None;
+                self.disarm(fd, interest);
+            }
             return;
         };
-        // The registration is gone with the event. The fd may still be ready
-        // for other waiters.
-        if !queue.is_empty() {
-            self.arm(fd, interest);
+        // The fd may still be ready for other waiters.
+        if let Some(next) = &queue.head {
+            let owner = next.borrow().extra().as_poll().owner_of(fd);
+            self.arm(WaitArg {
+                fd,
+                interest,
+                owner,
+            });
         }
 
         let mut op = key.borrow();
+        let owner = op.extra().as_poll().owner_of(fd);
         if !op.extra_mut().as_poll_mut().handle_event(fd) {
             return;
         }
@@ -561,6 +634,7 @@ impl Driver {
         match res {
             // Submit all fds back to the front of the queue.
             Poll::Pending => {
+                self.set_empty(fd, interest, owner);
                 let extra = op.extra_mut().as_poll_mut();
                 extra.reset();
                 let args = extra.track.iter().map(|t| t.arg).collect();
@@ -573,10 +647,26 @@ impl Driver {
                     let nonempty = op.carrier.sock_nonempty(*len, ev.data as usize);
                     // The next receive doesn't need to wait if the peer is
                     // closed, even if there is no data.
-                    op.extra_mut().as_poll_mut().sock_nonempty = nonempty.filter(|n| *n || !eof);
+                    let nonempty = nonempty.filter(|n| *n || !eof);
+                    op.extra_mut().as_poll_mut().sock_nonempty = nonempty;
+                    if nonempty == Some(false) {
+                        self.set_empty(fd, interest, owner);
+                    }
                 }
                 op.set_result(res)
             }
+        }
+    }
+
+    /// The socket with the id is seen empty after the last event.
+    fn set_empty(&mut self, fd: RawFd, interest: Interest, owner: u64) {
+        if let Registration::Edge {
+            owner: registered,
+            fresh,
+        } = &mut self.slots[fd as usize].queue(interest).registration
+            && *registered == owner
+        {
+            *fresh = true;
         }
     }
 

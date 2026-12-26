@@ -34,6 +34,9 @@ pub struct WaitArg {
     pub fd: RawFd,
     /// The interest to be registered.
     pub interest: Interest,
+    /// See `AsSocketState::socket_id`.
+    #[cfg(kqueue)]
+    pub(crate) owner: u64,
 }
 
 /// Abstraction of operations.
@@ -175,7 +178,23 @@ impl<T: crate::OpCode> Carry for Carrier<T> {
 impl Decision {
     /// Decide to wait for the given fd with the given interest.
     pub fn wait_for(fd: RawFd, interest: Interest) -> Self {
-        Self::Wait(Multi::from_buf([WaitArg { fd, interest }]))
+        Self::Wait(Multi::from_buf([WaitArg {
+            fd,
+            interest,
+            #[cfg(kqueue)]
+            owner: 0,
+        }]))
+    }
+
+    /// Set the id of the socket to wait for, see `AsSocketState::socket_id`.
+    #[cfg(kqueue)]
+    pub(crate) fn with_owner(mut self, id: u64) -> Self {
+        if let Self::Wait(args) = &mut self
+            && let [arg] = args.as_mut_slice()
+        {
+            arg.owner = id;
+        }
+        self
     }
 
     /// Decide to wait for many fds.
@@ -213,6 +232,8 @@ impl WaitArg {
         Self {
             fd,
             interest: Interest::Readable,
+            #[cfg(kqueue)]
+            owner: 0,
         }
     }
 
@@ -221,6 +242,8 @@ impl WaitArg {
         Self {
             fd,
             interest: Interest::Writable,
+            #[cfg(kqueue)]
+            owner: 0,
         }
     }
 }

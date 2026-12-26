@@ -13,6 +13,7 @@ use std::{
         unix::net::{UnixDatagram, UnixStream},
     },
     panic::{AssertUnwindSafe, catch_unwind},
+    sync::atomic::{AtomicU64, Ordering},
     task::Poll,
     time::{Duration, Instant},
 };
@@ -34,14 +35,20 @@ struct Socket {
     inner: OwnedFd,
     drained: Cell<bool>,
     full: Cell<bool>,
+    id: u64,
 }
 
 impl Socket {
     fn new(inner: impl Into<OwnedFd>, drained: bool) -> SharedFd<Self> {
+        Self::new_with_id(inner, drained, 0)
+    }
+
+    fn new_with_id(inner: impl Into<OwnedFd>, drained: bool, id: u64) -> SharedFd<Self> {
         SharedFd::new(Self {
             inner: inner.into(),
             drained: Cell::new(drained),
             full: Cell::new(false),
+            id,
         })
     }
 }
@@ -53,6 +60,10 @@ impl AsFd for Socket {
 }
 
 impl AsSocketState for Socket {
+    fn socket_id(&self) -> u64 {
+        self.id
+    }
+
     fn recv_poll_first(&self) -> bool {
         self.drained.get()
     }
@@ -76,6 +87,22 @@ fn pair() -> (SharedFd<Socket>, UnixStream) {
     let (a, b) = UnixStream::pair().unwrap();
     a.set_nonblocking(true).unwrap();
     (Socket::new(a, false), b)
+}
+
+/// The driver registers the socket only once to receive from it.
+fn pair_with_id() -> (SharedFd<Socket>, UnixStream) {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+
+    let (a, b) = UnixStream::pair().unwrap();
+    a.set_nonblocking(true).unwrap();
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    (Socket::new_with_id(a, false, id), b)
+}
+
+/// Run the test with both kinds of sockets.
+fn with_and_without_id(test: impl Fn(fn() -> (SharedFd<Socket>, UnixStream))) {
+    test(pair);
+    test(pair_with_id);
 }
 
 fn recv(fd: &SharedFd<Socket>, len: usize) -> Recv<Vec<u8>, SharedFd<Socket>> {
@@ -122,65 +149,76 @@ fn driver_readable(driver: &Proactor, timeout: Duration) -> bool {
 
 #[test]
 fn read_remaining_data() {
-    let mut driver = Proactor::new().unwrap();
-    let (a, mut b) = pair();
-    b.write_all(&[0; 8]).unwrap();
-    for _ in 0..2 {
-        let op = Read::new(a.clone(), Vec::with_capacity(4));
-        assert_eq!(run(&mut driver, op).unwrap(), 4);
-    }
+    with_and_without_id(|pair| {
+        let mut driver = Proactor::new().unwrap();
+        let (a, mut b) = pair();
+        b.write_all(&[0; 8]).unwrap();
+        for _ in 0..2 {
+            let op = Read::new(a.clone(), Vec::with_capacity(4));
+            assert_eq!(run(&mut driver, op).unwrap(), 4);
+        }
+    });
 }
 
 #[test]
 fn poll_ready_fd_repeatedly() {
-    let mut driver = Proactor::new().unwrap();
-    let (a, mut b) = pair();
-    b.write_all(&[0]).unwrap();
-    for _ in 0..3 {
-        for interest in [Interest::Readable, Interest::Writable] {
-            run(&mut driver, PollOnce::new(a.clone(), interest)).unwrap();
+    with_and_without_id(|pair| {
+        let mut driver = Proactor::new().unwrap();
+        let (a, mut b) = pair();
+        b.write_all(&[0]).unwrap();
+        for _ in 0..3 {
+            for interest in [Interest::Readable, Interest::Writable] {
+                run(&mut driver, PollOnce::new(a.clone(), interest)).unwrap();
+            }
         }
-    }
+    });
 }
 
 #[test]
 fn one_event_for_many_waiters() {
-    let mut driver = Proactor::new().unwrap();
-    let (a, mut b) = pair();
-    let keys = [(); 4].map(|_| submit(&mut driver, recv(&a, 4)));
-    b.write_all(&[0; 16]).unwrap();
-    for key in keys {
-        assert_eq!(wait(&mut driver, key).unwrap(), 4);
-    }
+    with_and_without_id(|pair| {
+        let mut driver = Proactor::new().unwrap();
+        let (a, mut b) = pair();
+        let keys = [(); 4].map(|_| submit(&mut driver, recv(&a, 4)));
+        b.write_all(&[0; 16]).unwrap();
+        for key in keys {
+            assert_eq!(wait(&mut driver, key).unwrap(), 4);
+        }
+    });
 }
 
 #[test]
 fn eof_for_many_waiters() {
-    let mut driver = Proactor::new().unwrap();
-    let (a, b) = pair();
-    let keys = [(); 4].map(|_| submit(&mut driver, recv(&a, 4)));
-    drop(b);
-    for key in keys {
-        assert_eq!(wait(&mut driver, key).unwrap(), 0);
-    }
+    with_and_without_id(|pair| {
+        let mut driver = Proactor::new().unwrap();
+        let (a, b) = pair();
+        let keys = [(); 4].map(|_| submit(&mut driver, recv(&a, 4)));
+        drop(b);
+        for key in keys {
+            assert_eq!(wait(&mut driver, key).unwrap(), 0);
+        }
+    });
 }
 
 #[test]
 fn cancel_one_of_waiters() {
-    let mut driver = Proactor::new().unwrap();
-    let (a, mut b) = pair();
-    let first = submit(&mut driver, recv(&a, 4));
-    let second = submit(&mut driver, recv(&a, 4));
-    assert!(driver.cancel(first).is_none());
-    b.write_all(&[0; 4]).unwrap();
-    assert_eq!(wait(&mut driver, second).unwrap(), 4);
+    with_and_without_id(|pair| {
+        let mut driver = Proactor::new().unwrap();
+        let (a, mut b) = pair();
+        let first = submit(&mut driver, recv(&a, 4));
+        let second = submit(&mut driver, recv(&a, 4));
+        assert!(driver.cancel(first).is_none());
+        b.write_all(&[0; 4]).unwrap();
+        assert_eq!(wait(&mut driver, second).unwrap(), 4);
 
-    // The registration is deleted with the last waiter, and then added back.
-    let key = submit(&mut driver, recv(&a, 4));
-    assert!(driver.cancel(key).is_none());
-    let key = submit(&mut driver, recv(&a, 4));
-    b.write_all(&[0; 4]).unwrap();
-    assert_eq!(wait(&mut driver, key).unwrap(), 4);
+        // The registration is deleted with the last waiter, and then added
+        // back.
+        let key = submit(&mut driver, recv(&a, 4));
+        assert!(driver.cancel(key).is_none());
+        let key = submit(&mut driver, recv(&a, 4));
+        b.write_all(&[0; 4]).unwrap();
+        assert_eq!(wait(&mut driver, key).unwrap(), 4);
+    });
 }
 
 /// A fd without any state.
@@ -357,73 +395,77 @@ fn huge_timeout() {
 
 #[test]
 fn recv_waits_first_if_drained() {
-    let mut driver = Proactor::new().unwrap();
-    let (a, mut b) = pair();
+    with_and_without_id(|pair| {
+        let mut driver = Proactor::new().unwrap();
+        let (a, mut b) = pair();
 
-    // There is more data to read.
-    let key = submit(&mut driver, recv(&a, 4));
-    b.write_all(&[0; 6]).unwrap();
-    assert_eq!(wait(&mut driver, key).unwrap(), 4);
-    assert!(!a.drained.get());
-    assert!(matches!(
-        driver.push(recv(&a, 4)),
-        PushEntry::Ready(BufResult(Ok(2), _))
-    ));
+        // There is more data to read.
+        let key = submit(&mut driver, recv(&a, 4));
+        b.write_all(&[0; 6]).unwrap();
+        assert_eq!(wait(&mut driver, key).unwrap(), 4);
+        assert!(!a.drained.get());
+        assert!(matches!(
+            driver.push(recv(&a, 4)),
+            PushEntry::Ready(BufResult(Ok(2), _))
+        ));
 
-    // There may be more data if the buffer is full.
-    let key = submit(&mut driver, recv(&a, 4));
-    b.write_all(&[0; 4]).unwrap();
-    assert_eq!(wait(&mut driver, key).unwrap(), 4);
-    assert!(!a.drained.get());
+        // There may be more data if the buffer is full.
+        let key = submit(&mut driver, recv(&a, 4));
+        b.write_all(&[0; 4]).unwrap();
+        assert_eq!(wait(&mut driver, key).unwrap(), 4);
+        assert!(!a.drained.get());
 
-    // A short read drains the socket.
-    let key = submit(&mut driver, recv(&a, 8));
-    b.write_all(&[0; 4]).unwrap();
-    assert_eq!(wait(&mut driver, key).unwrap(), 4);
-    assert!(a.drained.get());
+        // A short read drains the socket.
+        let key = submit(&mut driver, recv(&a, 8));
+        b.write_all(&[0; 4]).unwrap();
+        assert_eq!(wait(&mut driver, key).unwrap(), 4);
+        assert!(a.drained.get());
 
-    // The data is not lost if it comes before the next op.
-    b.write_all(&[0; 4]).unwrap();
-    assert_eq!(run(&mut driver, recv(&a, 8)).unwrap(), 4);
-    assert!(a.drained.get());
+        // The data is not lost if it comes before the next op.
+        b.write_all(&[0; 4]).unwrap();
+        assert_eq!(run(&mut driver, recv(&a, 8)).unwrap(), 4);
+        assert!(a.drained.get());
 
-    // The state is updated when a buffer is filled after waiting first.
-    b.write_all(&[0; 8]).unwrap();
-    assert_eq!(run(&mut driver, recv(&a, 4)).unwrap(), 4);
-    assert!(!a.drained.get());
-    assert!(matches!(
-        driver.push(recv(&a, 8)),
-        PushEntry::Ready(BufResult(Ok(4), _))
-    ));
+        // The state is updated when a buffer is filled after waiting first.
+        b.write_all(&[0; 8]).unwrap();
+        assert_eq!(run(&mut driver, recv(&a, 4)).unwrap(), 4);
+        assert!(!a.drained.get());
+        assert!(matches!(
+            driver.push(recv(&a, 8)),
+            PushEntry::Ready(BufResult(Ok(4), _))
+        ));
 
-    // An empty buffer doesn't need any data, so it is always tried. There
-    // should be some data, because it fails with EAGAIN on an empty Unix socket
-    // since FreeBSD 15.
-    b.write_all(&[0; 4]).unwrap();
-    a.drained.set(true);
-    assert!(matches!(
-        driver.push(recv(&a, 0)),
-        PushEntry::Ready(BufResult(Ok(0), _))
-    ));
-    assert_eq!(run(&mut driver, recv(&a, 8)).unwrap(), 4);
+        // An empty buffer doesn't need any data, so it is always tried. There
+        // should be some data, because it fails with EAGAIN on an empty Unix
+        // socket since FreeBSD 15.
+        b.write_all(&[0; 4]).unwrap();
+        a.drained.set(true);
+        assert!(matches!(
+            driver.push(recv(&a, 0)),
+            PushEntry::Ready(BufResult(Ok(0), _))
+        ));
+        assert_eq!(run(&mut driver, recv(&a, 8)).unwrap(), 4);
 
-    drop(b);
-    assert_eq!(run(&mut driver, recv(&a, 4)).unwrap(), 0);
+        drop(b);
+        assert_eq!(run(&mut driver, recv(&a, 4)).unwrap(), 0);
+    });
 }
 
 #[test]
 fn peek_does_not_drain() {
-    let mut driver = Proactor::new().unwrap();
-    let (a, mut b) = pair();
-    let peek = Recv::new(a.clone(), Vec::<u8>::with_capacity(8), RecvFlags::PEEK);
-    let key = submit(&mut driver, peek);
-    b.write_all(&[0; 4]).unwrap();
-    assert_eq!(wait(&mut driver, key).unwrap(), 4);
-    assert!(!a.drained.get());
-    assert!(matches!(
-        driver.push(recv(&a, 4)),
-        PushEntry::Ready(BufResult(Ok(4), _))
-    ));
+    with_and_without_id(|pair| {
+        let mut driver = Proactor::new().unwrap();
+        let (a, mut b) = pair();
+        let peek = Recv::new(a.clone(), Vec::<u8>::with_capacity(8), RecvFlags::PEEK);
+        let key = submit(&mut driver, peek);
+        b.write_all(&[0; 4]).unwrap();
+        assert_eq!(wait(&mut driver, key).unwrap(), 4);
+        assert!(!a.drained.get());
+        assert!(matches!(
+            driver.push(recv(&a, 4)),
+            PushEntry::Ready(BufResult(Ok(4), _))
+        ));
+    });
 }
 
 /// An empty datagram has no bytes to read, but it should complete the op.
@@ -564,37 +606,39 @@ fn close_peer_of_full_socket() {
 
 #[test]
 fn recv_vectored_waits_first_if_drained() {
-    fn op(fd: &SharedFd<Socket>, len: usize) -> RecvVectored<[Vec<u8>; 2], SharedFd<Socket>> {
-        let bufs = [Vec::with_capacity(len / 2), Vec::with_capacity(len / 2)];
-        RecvVectored::new(fd.clone(), bufs, RecvFlags::empty())
-    }
+    with_and_without_id(|pair| {
+        fn op(fd: &SharedFd<Socket>, len: usize) -> RecvVectored<[Vec<u8>; 2], SharedFd<Socket>> {
+            let bufs = [Vec::with_capacity(len / 2), Vec::with_capacity(len / 2)];
+            RecvVectored::new(fd.clone(), bufs, RecvFlags::empty())
+        }
 
-    let mut driver = Proactor::new().unwrap();
-    let (a, mut b) = pair();
+        let mut driver = Proactor::new().unwrap();
+        let (a, mut b) = pair();
 
-    // There may be more data if both buffers are full.
-    let key = submit(&mut driver, op(&a, 4));
-    b.write_all(&[0; 6]).unwrap();
-    assert_eq!(wait(&mut driver, key).unwrap(), 4);
-    assert!(!a.drained.get());
-    assert!(matches!(
-        driver.push(op(&a, 4)),
-        PushEntry::Ready(BufResult(Ok(2), _))
-    ));
+        // There may be more data if both buffers are full.
+        let key = submit(&mut driver, op(&a, 4));
+        b.write_all(&[0; 6]).unwrap();
+        assert_eq!(wait(&mut driver, key).unwrap(), 4);
+        assert!(!a.drained.get());
+        assert!(matches!(
+            driver.push(op(&a, 4)),
+            PushEntry::Ready(BufResult(Ok(2), _))
+        ));
 
-    // A short read drains the socket, even if the first buffer is full.
-    let key = submit(&mut driver, op(&a, 8));
-    b.write_all(&[0; 6]).unwrap();
-    assert_eq!(wait(&mut driver, key).unwrap(), 6);
-    assert!(a.drained.get());
+        // A short read drains the socket, even if the first buffer is full.
+        let key = submit(&mut driver, op(&a, 8));
+        b.write_all(&[0; 6]).unwrap();
+        assert_eq!(wait(&mut driver, key).unwrap(), 6);
+        assert!(a.drained.get());
 
-    // The data is not lost if it comes before the next op.
-    b.write_all(&[0; 6]).unwrap();
-    let key = submit(&mut driver, op(&a, 8));
-    assert_eq!(wait(&mut driver, key).unwrap(), 6);
+        // The data is not lost if it comes before the next op.
+        b.write_all(&[0; 6]).unwrap();
+        let key = submit(&mut driver, op(&a, 8));
+        assert_eq!(wait(&mut driver, key).unwrap(), 6);
 
-    drop(b);
-    assert_eq!(run(&mut driver, op(&a, 8)).unwrap(), 0);
+        drop(b);
+        assert_eq!(run(&mut driver, op(&a, 8)).unwrap(), 0);
+    });
 }
 
 fn pipe(nonblocking: bool) -> (File, SharedFd<OwnedFd>) {
@@ -676,29 +720,31 @@ fn poll_now(driver: &mut Proactor) -> bool {
 /// A cancelled receive has found the socket empty.
 #[test]
 fn recv_waits_first_after_cancel() {
-    let mut driver = Proactor::new().unwrap();
-    let (a, mut b) = pair();
-    let key = submit(&mut driver, recv(&a, 4));
-    assert!(!a.drained.get());
-    assert!(driver.cancel(key).is_none());
-    assert!(poll_now(&mut driver));
-    assert!(a.drained.get());
+    with_and_without_id(|pair| {
+        let mut driver = Proactor::new().unwrap();
+        let (a, mut b) = pair();
+        let key = submit(&mut driver, recv(&a, 4));
+        assert!(!a.drained.get());
+        assert!(driver.cancel(key).is_none());
+        assert!(poll_now(&mut driver));
+        assert!(a.drained.get());
 
-    // The data is not lost if it comes before the next op.
-    b.write_all(&[0; 8]).unwrap();
-    assert_eq!(run(&mut driver, recv(&a, 4)).unwrap(), 4);
-    assert!(!a.drained.get());
-    assert!(matches!(
-        driver.push(recv(&a, 4)),
-        PushEntry::Ready(BufResult(Ok(4), _))
-    ));
+        // The data is not lost if it comes before the next op.
+        b.write_all(&[0; 8]).unwrap();
+        assert_eq!(run(&mut driver, recv(&a, 4)).unwrap(), 4);
+        assert!(!a.drained.get());
+        assert!(matches!(
+            driver.push(recv(&a, 4)),
+            PushEntry::Ready(BufResult(Ok(4), _))
+        ));
 
-    // A cancelled send tells nothing about it.
-    fill(&mut driver, &a);
-    let key = submit(&mut driver, send(&a, 4));
-    assert!(driver.cancel(key).is_none());
-    assert!(poll_now(&mut driver));
-    assert!(!a.drained.get());
+        // A cancelled send tells nothing about it.
+        fill(&mut driver, &a);
+        let key = submit(&mut driver, send(&a, 4));
+        assert!(driver.cancel(key).is_none());
+        assert!(poll_now(&mut driver));
+        assert!(!a.drained.get());
+    });
 }
 
 /// The deletion replaces the pending registration of the same filter only.
@@ -736,19 +782,21 @@ fn cancel_before_registered() {
 /// The remaining data of a closed peer can be read without waiting.
 #[test]
 fn recv_remaining_data_after_eof() {
-    let mut driver = Proactor::new().unwrap();
-    let (a, mut b) = pair();
-    a.drained.set(true);
-    b.write_all(&[0; 8]).unwrap();
-    drop(b);
-    assert_eq!(run(&mut driver, recv(&a, 4)).unwrap(), 4);
-    assert!(!a.drained.get());
-    for len in [4, 0] {
-        match driver.push(recv(&a, 4)) {
-            PushEntry::Ready(BufResult(res, _)) => assert_eq!(res.unwrap(), len),
-            PushEntry::Pending(_) => panic!("the op should be completed"),
+    with_and_without_id(|pair| {
+        let mut driver = Proactor::new().unwrap();
+        let (a, mut b) = pair();
+        a.drained.set(true);
+        b.write_all(&[0; 8]).unwrap();
+        drop(b);
+        assert_eq!(run(&mut driver, recv(&a, 4)).unwrap(), 4);
+        assert!(!a.drained.get());
+        for len in [4, 0] {
+            match driver.push(recv(&a, 4)) {
+                PushEntry::Ready(BufResult(res, _)) => assert_eq!(res.unwrap(), len),
+                PushEntry::Pending(_) => panic!("the op should be completed"),
+            }
         }
-    }
+    });
 }
 
 /// Submit a receive for each of the sockets, all of which have data.
@@ -762,8 +810,8 @@ fn recv_many(
     Option<Key<Recv<Vec<u8>, SharedFd<Socket>>>>,
 )> {
     (0..count)
-        .map(|_| {
-            let (a, mut b) = pair();
+        .map(|i| {
+            let (a, mut b) = if i % 3 == 0 { pair() } else { pair_with_id() };
             let key = submit(driver, recv(&a, 4));
             b.write_all(&[0; 4]).unwrap();
             (a, b, Some(key))
@@ -940,4 +988,167 @@ fn send_inline_buffer_after_full() {
         panic!("the send should fail")
     };
     assert_eq!(res.unwrap_err().raw_os_error(), Some(libc::EPIPE));
+}
+
+/// Count the wakeups when `count` messages come, and nobody waits for them.
+fn wakeups_without_waiters(driver: &mut Proactor, peer: &mut UnixStream, count: usize) -> usize {
+    (0..count)
+        .filter(|_| {
+            peer.write_all(&[0; 4]).unwrap();
+            poll_now(driver)
+        })
+        .count()
+}
+
+/// The registration of a socket with an id is kept, but not forever.
+#[test]
+fn few_spurious_wakeups_with_id() {
+    let mut driver = Proactor::new().unwrap();
+    let (a, mut b) = pair_with_id();
+    for _ in 0..3 {
+        // Completed, and then cancelled.
+        let key = submit(&mut driver, recv(&a, 64));
+        b.write_all(&[0; 4]).unwrap();
+        assert_eq!(wait(&mut driver, key).unwrap(), 4);
+        assert!(wakeups_without_waiters(&mut driver, &mut b, 6) <= 2);
+        assert_eq!(run_or_ready(&mut driver, recv(&a, 64)).unwrap(), 24);
+
+        let key = submit(&mut driver, recv(&a, 64));
+        poll_now(&mut driver);
+        assert!(driver.cancel(key).is_none());
+        assert!(poll_now(&mut driver));
+        assert!(wakeups_without_waiters(&mut driver, &mut b, 6) <= 2);
+        assert_eq!(run_or_ready(&mut driver, recv(&a, 64)).unwrap(), 24);
+    }
+}
+
+/// The kernel doesn't change the mode of the registration, if it is used by an
+/// op without the id later.
+#[test]
+fn few_spurious_wakeups_with_mixed_ops() {
+    let mut driver = Proactor::new().unwrap();
+    let (a, mut b) = pair_with_id();
+    for cancel in [false, true, false, true] {
+        let key = submit(&mut driver, recv(&a, 64));
+        b.write_all(&[0; 4]).unwrap();
+        assert_eq!(wait(&mut driver, key).unwrap(), 4);
+
+        let key = submit(&mut driver, PollOnce::new(a.clone(), Interest::Readable));
+        poll_now(&mut driver);
+        if cancel {
+            assert!(driver.cancel(key).is_none());
+            assert!(poll_now(&mut driver));
+        } else {
+            b.write_all(&[0; 4]).unwrap();
+            wait(&mut driver, key).unwrap();
+        }
+        assert!(wakeups_without_waiters(&mut driver, &mut b, 6) <= 2);
+
+        let len = if cancel { 24 } else { 28 };
+        assert_eq!(run_or_ready(&mut driver, recv(&a, 64)).unwrap(), len);
+    }
+}
+
+/// Ops with and without the id wait for the same socket.
+#[test]
+fn mixed_waiters() {
+    let mut driver = Proactor::new().unwrap();
+    let (a, mut b) = pair_with_id();
+    for i in 0..24 {
+        let poll =
+            |driver: &mut Proactor| submit(driver, PollOnce::new(a.clone(), Interest::Readable));
+        let before = (i % 2 == 0).then(|| poll(&mut driver));
+        let key = submit(&mut driver, recv(&a, 4));
+        let after = (i % 3 == 0).then(|| poll(&mut driver));
+        if i % 4 < 2 {
+            poll_now(&mut driver);
+        }
+        // There are still 4 bytes for the last one.
+        b.write_all(&[0; 8]).unwrap();
+        for key in before.into_iter().chain(after) {
+            wait(&mut driver, key).unwrap();
+        }
+        assert_eq!(wait(&mut driver, key).unwrap(), 4);
+        assert_eq!(run_or_ready(&mut driver, recv(&a, 4)).unwrap(), 4);
+    }
+}
+
+/// A new socket takes the fd of the closed one, which was registered.
+#[test]
+fn reuse_registered_fd() {
+    let mut driver = Proactor::new().unwrap();
+    // Choose a large number, or it may be taken by other tests.
+    let (placeholder, _) = pair();
+    let raw = unsafe { libc::fcntl(placeholder.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 300) };
+    assert!(raw >= 300);
+    let mut fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    for id in 1..=30 {
+        let (a, mut b) = UnixStream::pair().unwrap();
+        a.set_nonblocking(true).unwrap();
+        // It closes the socket used in the last iteration.
+        assert_eq!(unsafe { libc::dup2(a.as_raw_fd(), raw) }, raw);
+        let socket = Socket::new_with_id(fd, false, id);
+        let key = submit(&mut driver, recv(&socket, 64));
+        if id % 2 == 0 {
+            poll_now(&mut driver);
+        }
+        if id % 3 == 0 {
+            // The registration is kept.
+            assert!(driver.cancel(key).is_none());
+            poll_now(&mut driver);
+        } else {
+            b.write_all(&[0; 4]).unwrap();
+            assert_eq!(wait(&mut driver, key).unwrap(), 4);
+        }
+        fd = socket.try_unwrap().ok().unwrap().inner;
+    }
+}
+
+/// The peer keeps sending to a slow receiver, while the driver is busy with
+/// another socket. It should be woken up only a few times for each receive.
+#[test]
+fn slow_receiver() {
+    const ROUNDS: usize = 50;
+    const MESSAGES: usize = 20;
+
+    with_and_without_id(|pair| {
+        let mut driver = Proactor::new().unwrap();
+        let (slow, mut slow_peer) = pair();
+        let (busy, mut busy_peer) = pair();
+        let mut polls = 0;
+        for _ in 0..ROUNDS {
+            let mut len = 0;
+            let key = submit(&mut driver, recv(&slow, 8));
+            for _ in 0..MESSAGES {
+                slow_peer.write_all(&[0; 8]).unwrap();
+                let mut key = submit(&mut driver, recv(&busy, 8));
+                busy_peer.write_all(&[0; 4]).unwrap();
+                loop {
+                    driver.poll(Some(TIMEOUT)).unwrap();
+                    polls += 1;
+                    match driver.pop(key) {
+                        PushEntry::Ready(BufResult(res, _)) => {
+                            assert_eq!(res.unwrap(), 4);
+                            break;
+                        }
+                        PushEntry::Pending(k) => key = k,
+                    }
+                }
+            }
+            len += wait(&mut driver, key).unwrap();
+            // All of the data is still there.
+            while len < MESSAGES * 8 {
+                len += run_or_ready(&mut driver, recv(&slow, 24)).unwrap();
+            }
+            assert_eq!(len, MESSAGES * 8);
+        }
+        assert!(polls <= ROUNDS * (MESSAGES + 3), "polled {polls} times");
+    });
+}
+
+fn run_or_ready<T: OpCode + 'static>(driver: &mut Proactor, op: T) -> io::Result<usize> {
+    match submit_or_ready(driver, op) {
+        Ok(len) => Ok(len),
+        Err(key) => wait(driver, key),
+    }
 }

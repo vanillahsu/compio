@@ -118,6 +118,14 @@ fn recv_waits_first(fd: &impl AsSocketState, flags: RecvFlags, capacity: usize) 
     flags.is_empty() && capacity > 0 && fd.recv_poll_first()
 }
 
+/// The id of the socket to wait for. With flags, the socket may have data even
+/// if there is nothing to receive, such as `MSG_OOB`, so it should be always
+/// registered again.
+#[cfg(kqueue)]
+fn recv_owner(fd: &impl AsSocketState, flags: RecvFlags) -> u64 {
+    if flags.is_empty() { fd.socket_id() } else { 0 }
+}
+
 /// Whether there is more data after receiving `len` bytes, when the kernel
 /// reported `readable` bytes before.
 #[cfg(kqueue)]
@@ -137,10 +145,14 @@ unsafe impl<T: IoBufMut, S: AsSocketState> OpCode for Recv<T, S> {
 
     fn pre_submit(&mut self, _: &mut Self::Control) -> io::Result<Decision> {
         let fd = self.fd.as_fd().as_raw_fd();
-        if recv_waits_first(&self.fd, self.flags, self.buffer.buf_capacity()) {
-            return Ok(Decision::wait_for(fd, Readable));
-        }
-        decide(fd, Readable, || self.call())
+        let decision = if recv_waits_first(&self.fd, self.flags, self.buffer.buf_capacity()) {
+            Decision::wait_for(fd, Readable)
+        } else {
+            decide(fd, Readable, || self.call())?
+        };
+        #[cfg(kqueue)]
+        let decision = decision.with_owner(recv_owner(&self.fd, self.flags));
+        Ok(decision)
     }
 
     fn op_type(&mut self, _: &mut Self::Control) -> Option<OpType> {
@@ -245,10 +257,14 @@ unsafe impl<T: IoVectoredBufMut, S: AsSocketState> OpCode for RecvVectored<T, S>
 
     fn pre_submit(&mut self, control: &mut Self::Control) -> io::Result<Decision> {
         let fd = self.fd.as_fd().as_raw_fd();
-        if recv_waits_first(&self.fd, self.flags, self.buffer.total_capacity()) {
-            return Ok(Decision::wait_for(fd, Readable));
-        }
-        decide(fd, Readable, || self.call(control))
+        let decision = if recv_waits_first(&self.fd, self.flags, self.buffer.total_capacity()) {
+            Decision::wait_for(fd, Readable)
+        } else {
+            decide(fd, Readable, || self.call(control))?
+        };
+        #[cfg(kqueue)]
+        let decision = decision.with_owner(recv_owner(&self.fd, self.flags));
+        Ok(decision)
     }
 
     fn op_type(&mut self, _: &mut Self::Control) -> Option<OpType> {

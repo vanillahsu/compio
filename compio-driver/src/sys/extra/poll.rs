@@ -42,6 +42,16 @@ impl Extra {
         self.track.push(arg.into());
     }
 
+    /// The id of the socket which owns the fd, or 0 if it is unknown.
+    #[cfg(kqueue)]
+    #[inline]
+    pub fn owner_of(&self, fd: RawFd) -> u64 {
+        self.track
+            .iter()
+            .find(|t| t.arg.fd == fd)
+            .map_or(0, |t| t.arg.owner)
+    }
+
     #[inline]
     pub fn handle_event(&mut self, fd: RawFd) -> bool {
         // Most of the ops wait for only one fd.

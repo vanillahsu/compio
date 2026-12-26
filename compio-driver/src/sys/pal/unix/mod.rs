@@ -41,6 +41,16 @@ pub trait AsSocketState: AsFd {
         let _ = extra;
     }
 
+    /// The unique id of the socket, or 0 if there is none.
+    ///
+    /// The driver may register the socket only once if it has an id, and uses
+    /// the id to find out that the fd is closed and reused. The id must never
+    /// be used by another socket, even after this one is closed, or the
+    /// operations may wait forever.
+    fn socket_id(&self) -> u64 {
+        0
+    }
+
     /// Update whether the socket is full after a send.
     fn set_send_full(&self, full: bool) {
         let _ = full;
@@ -58,6 +68,10 @@ impl<T: AsSocketState> AsSocketState for crate::SharedFd<T> {
 
     fn set_recv(&self, extra: &Extra) {
         (**self).set_recv(extra)
+    }
+
+    fn socket_id(&self) -> u64 {
+        (**self).socket_id()
     }
 
     fn set_accept(&self, extra: &Extra) {

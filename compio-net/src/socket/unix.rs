@@ -16,9 +16,28 @@ const UNSET: u8 = 0;
 const EMPTY: u8 = 1;
 const NON_EMPTY: u8 = 2;
 
+/// A unique id for the sockets, which is never reused. 0 means no id.
+#[cfg(any(
+    target_vendor = "apple",
+    target_os = "freebsd",
+    target_os = "dragonfly"
+))]
+fn next_id() -> u64 {
+    use std::sync::atomic::AtomicU64;
+
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 #[derive(Debug)]
 pub(super) struct SocketState {
     state: AtomicU8,
+    #[cfg(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "dragonfly"
+    ))]
+    id: u64,
 }
 
 impl Default for SocketState {
@@ -31,6 +50,12 @@ impl SocketState {
     pub(super) fn new() -> Self {
         Self {
             state: AtomicU8::new(0),
+            #[cfg(any(
+                target_vendor = "apple",
+                target_os = "freebsd",
+                target_os = "dragonfly"
+            ))]
+            id: next_id(),
         }
     }
 
@@ -104,6 +129,15 @@ impl AsSocketState for SocketWithState {
 
     fn set_accept(&self, extra: &Extra) {
         self.state.set_accept(extra);
+    }
+
+    #[cfg(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "dragonfly"
+    ))]
+    fn socket_id(&self) -> u64 {
+        self.state.id
     }
 
     fn send_poll_first(&self) -> bool {
