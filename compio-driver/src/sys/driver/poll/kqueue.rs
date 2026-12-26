@@ -525,10 +525,10 @@ impl Driver {
         let key = unsafe { crate::key::BorrowedKey::from_raw(user_data) };
         let op_type = key.borrow().carrier.op_type();
         if let Some(OpType::Aio(aiocbp)) = op_type {
-            let res = match unsafe { libc::aio_error(aiocbp.as_ptr()) } {
-                libc::EINPROGRESS => return,
-                _ => syscall!(libc::aio_return(aiocbp.as_ptr())),
-            };
+            // The event is only reported after the AIO is completed, and the
+            // error is returned here as well, so there's no need to call
+            // `aio_error`.
+            let res = syscall!(libc::aio_return(aiocbp.as_ptr()));
             // SAFETY: the AIO is completed, and we take back the leaked key.
             let key = unsafe { ErasedKey::from_raw(user_data) };
             Entry::new(key, res).notify();
