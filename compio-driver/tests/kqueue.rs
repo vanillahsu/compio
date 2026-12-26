@@ -664,3 +664,89 @@ fn write_to_blocking_pipe() {
     assert_eq!(wait(&mut driver, key).unwrap(), 4);
     r.read_exact(&mut [0; 8]).unwrap();
 }
+
+fn poll_now(driver: &mut Proactor) -> bool {
+    match driver.poll(Some(Duration::ZERO)) {
+        Ok(()) => true,
+        Err(e) if e.kind() == io::ErrorKind::TimedOut => false,
+        Err(e) => panic!("poll failed: {e}"),
+    }
+}
+
+/// A cancelled receive has found the socket empty.
+#[test]
+fn recv_waits_first_after_cancel() {
+    let mut driver = Proactor::new().unwrap();
+    let (a, mut b) = pair();
+    let key = submit(&mut driver, recv(&a, 4));
+    assert!(!a.drained.get());
+    assert!(driver.cancel(key).is_none());
+    assert!(poll_now(&mut driver));
+    assert!(a.drained.get());
+
+    // The data is not lost if it comes before the next op.
+    b.write_all(&[0; 8]).unwrap();
+    assert_eq!(run(&mut driver, recv(&a, 4)).unwrap(), 4);
+    assert!(!a.drained.get());
+    assert!(matches!(
+        driver.push(recv(&a, 4)),
+        PushEntry::Ready(BufResult(Ok(4), _))
+    ));
+
+    // A cancelled send tells nothing about it.
+    fill(&mut driver, &a);
+    let key = submit(&mut driver, send(&a, 4));
+    assert!(driver.cancel(key).is_none());
+    assert!(poll_now(&mut driver));
+    assert!(!a.drained.get());
+}
+
+/// The deletion replaces the pending registration of the same filter only.
+#[test]
+fn cancel_before_registered() {
+    let mut driver = Proactor::new().unwrap();
+    let (a, mut b) = pair();
+    fill(&mut driver, &a);
+    let write = submit(&mut driver, send(&a, 4));
+
+    // Neither registered nor known by the kernel.
+    let key = submit(&mut driver, recv(&a, 4));
+    assert!(driver.cancel(key).is_none());
+    // Registered already, and then registered again.
+    assert!(poll_now(&mut driver));
+    let key = submit(&mut driver, recv(&a, 4));
+    poll_now(&mut driver);
+    assert!(driver.cancel(key).is_none());
+    let key = submit(&mut driver, recv(&a, 4));
+    assert!(driver.cancel(key).is_none());
+    assert!(poll_now(&mut driver));
+
+    // Nobody waits for it now.
+    b.write_all(&[0; 4]).unwrap();
+    assert!(!poll_now(&mut driver));
+    assert_eq!(run(&mut driver, recv(&a, 4)).unwrap(), 4);
+
+    // The send is still waiting.
+    b.set_nonblocking(true).unwrap();
+    let mut buf = vec![0; 65536];
+    while b.read(&mut buf).is_ok_and(|len| len > 0) {}
+    assert_eq!(wait(&mut driver, write).unwrap(), 4);
+}
+
+/// The remaining data of a closed peer can be read without waiting.
+#[test]
+fn recv_remaining_data_after_eof() {
+    let mut driver = Proactor::new().unwrap();
+    let (a, mut b) = pair();
+    a.drained.set(true);
+    b.write_all(&[0; 8]).unwrap();
+    drop(b);
+    assert_eq!(run(&mut driver, recv(&a, 4)).unwrap(), 4);
+    assert!(!a.drained.get());
+    for len in [4, 0] {
+        match driver.push(recv(&a, 4)) {
+            PushEntry::Ready(BufResult(res, _)) => assert_eq!(res.unwrap(), len),
+            PushEntry::Pending(_) => panic!("the op should be completed"),
+        }
+    }
+}

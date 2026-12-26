@@ -21,6 +21,9 @@ const TAG_ADD: usize = 1;
 /// `udata` of `EV_DELETE` changes.
 const TAG_DELETE: usize = 2;
 
+/// The number of pending changes to look at when a registration is deleted.
+const MAX_DISARM_LOOKBACK: usize = 4;
+
 /// The longest timeout passed to the kernel. macOS rejects timeouts of `2^31`
 /// seconds and above, so anything longer than this waits without a timeout.
 const MAX_TIMEOUT: Duration = Duration::from_secs(100_000_000);
@@ -222,6 +225,27 @@ impl Driver {
         ));
     }
 
+    /// Queue the deletion of a registration.
+    fn disarm(&mut self, fd: RawFd, interest: Interest) {
+        let ident = fd as libc::uintptr_t;
+        let filter = filter_of(interest);
+        // The op is usually cancelled soon after it is submitted. If the
+        // registration is still pending, replace it instead of adding a change.
+        // Only the last change of the filter decides the final state, and the
+        // kernel applies all of them before reporting any event.
+        let pending = self
+            .changes
+            .iter_mut()
+            .rev()
+            .take(MAX_DISARM_LOOKBACK)
+            .find(|ev| ev.ident == ident && ev.filter == filter);
+        let change = make_kevent(ident, filter, libc::EV_DELETE, 0, TAG_DELETE as _);
+        match pending {
+            Some(ev) => *ev = change,
+            None => self.changes.push(change),
+        }
+    }
+
     #[inline]
     fn queue_submit(&mut self, key: ErasedKey, arg: WaitArg, front: bool) {
         let idx = arg.fd as usize;
@@ -256,13 +280,7 @@ impl Driver {
             if queue.remove(key) {
                 removed = true;
                 if queue.is_empty() {
-                    self.changes.push(make_kevent(
-                        fd as libc::uintptr_t,
-                        filter_of(interest),
-                        libc::EV_DELETE,
-                        0,
-                        TAG_DELETE as _,
-                    ));
+                    self.disarm(fd, interest);
                 }
             }
         }
@@ -281,6 +299,18 @@ impl Driver {
                 let mut pushed = false;
                 for fd in fds {
                     if self.remove_one(&key, fd) && !pushed {
+                        // The socket had no data, or the op would have been
+                        // completed. The next receive should wait first.
+                        let mut op = key.borrow();
+                        let extra = op.extra_mut().as_poll_mut();
+                        if extra
+                            .track
+                            .iter()
+                            .all(|t| matches!(t.arg.interest, Interest::Readable))
+                        {
+                            extra.sock_nonempty = Some(false);
+                        }
+                        drop(op);
                         self.cancelled.push(Entry::new_cancelled(key.clone()));
                         pushed = true;
                     }
@@ -479,9 +509,9 @@ impl Driver {
         ready
     }
 
-    /// `readable` is the count of bytes to read reported by the kernel, or
-    /// [`None`] if it is unknown.
-    fn dispatch_fd_event(&mut self, fd: RawFd, interest: Interest, readable: Option<usize>) {
+    /// `ev` is the event reported by the kernel, or [`None`] if there isn't
+    /// one.
+    fn dispatch_fd_event(&mut self, fd: RawFd, interest: Interest, ev: Option<&libc::kevent>) {
         let Some(slot) = self.slots.get_mut(fd as usize) else {
             return;
         };
@@ -510,9 +540,12 @@ impl Driver {
                 self.submit_all(key, args, true);
             }
             Poll::Ready(res) => {
-                if let (Ok(len), Some(readable)) = (&res, readable) {
-                    let nonempty = op.carrier.sock_nonempty(*len, readable);
-                    op.extra_mut().as_poll_mut().sock_nonempty = nonempty;
+                if let (Ok(len), Some(ev), Interest::Readable) = (&res, ev, interest) {
+                    let eof = (ev.flags & libc::EV_EOF) != 0;
+                    let nonempty = op.carrier.sock_nonempty(*len, ev.data as usize);
+                    // The next receive doesn't need to wait if the peer is
+                    // closed, even if there is no data.
+                    op.extra_mut().as_poll_mut().sock_nonempty = nonempty.filter(|n| *n || !eof);
                 }
                 op.set_result(res)
             }
@@ -547,11 +580,11 @@ impl Driver {
                 }
             }
             libc::EVFILT_READ => {
-                // The next read doesn't need to wait if the peer is closed.
-                let readable = ((ev.flags & libc::EV_EOF) == 0).then_some(ev.data as usize);
-                self.dispatch_fd_event(ev.ident as _, Interest::Readable, readable)
+                self.dispatch_fd_event(ev.ident as _, Interest::Readable, Some(ev))
             }
-            libc::EVFILT_WRITE => self.dispatch_fd_event(ev.ident as _, Interest::Writable, None),
+            libc::EVFILT_WRITE => {
+                self.dispatch_fd_event(ev.ident as _, Interest::Writable, Some(ev))
+            }
             _ => {}
         }
     }
