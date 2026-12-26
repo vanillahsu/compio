@@ -4,6 +4,7 @@
 #![cfg(kqueue)]
 
 use std::{
+    fs::File,
     io::{self, Write},
     os::{
         fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd},
@@ -175,6 +176,32 @@ fn flush_reports_failed_change() {
     assert!(driver.flush());
     let err = wait(&mut driver, key).unwrap_err();
     assert_eq!(err.raw_os_error(), Some(libc::EBADF));
+}
+
+/// The changes are kept if the kernel fails the whole call, and the next poll
+/// should still wait for events after submitting them.
+#[test]
+fn poll_waits_after_failed_flush() {
+    let mut driver = Proactor::new().unwrap();
+    let (a, mut b) = pair();
+    let key = submit(&mut driver, recv(&a, 4));
+
+    // Replace the kqueue with another file for a while to fail the call.
+    let kq = driver.as_raw_fd();
+    let null = File::open("/dev/null").unwrap();
+    let saved = unsafe { BorrowedFd::borrow_raw(kq) }
+        .try_clone_to_owned()
+        .unwrap();
+    assert_eq!(unsafe { libc::dup2(null.as_raw_fd(), kq) }, kq);
+    let need_poll = driver.flush();
+    assert_eq!(unsafe { libc::dup2(saved.as_raw_fd(), kq) }, kq);
+    assert!(need_poll);
+
+    let err = driver.poll(Some(Duration::from_millis(100))).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+
+    b.write_all(&[0; 4]).unwrap();
+    assert_eq!(wait(&mut driver, key).unwrap(), 4);
 }
 
 /// The number of failures is larger than the default size of the event list.
