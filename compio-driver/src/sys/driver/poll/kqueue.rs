@@ -497,7 +497,7 @@ impl Driver {
             if ev.filter == libc::EVFILT_AIO {
                 let key_raw = ev.udata as usize;
                 let key = unsafe { crate::key::BorrowedKey::from_raw(key_raw) };
-                let op = key.borrow();
+                let mut op = key.borrow();
                 if let Some(OpType::Aio(aiocbp)) = op.carrier.op_type() {
                     drop(op);
                     let err = unsafe { libc::aio_error(aiocbp.as_ptr()) };
