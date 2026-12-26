@@ -751,6 +751,120 @@ fn recv_remaining_data_after_eof() {
     }
 }
 
+/// Submit a receive for each of the sockets, all of which have data.
+#[allow(clippy::type_complexity)]
+fn recv_many(
+    driver: &mut Proactor,
+    count: usize,
+) -> Vec<(
+    SharedFd<Socket>,
+    UnixStream,
+    Option<Key<Recv<Vec<u8>, SharedFd<Socket>>>>,
+)> {
+    (0..count)
+        .map(|_| {
+            let (a, mut b) = pair();
+            let key = submit(driver, recv(&a, 4));
+            b.write_all(&[0; 4]).unwrap();
+            (a, b, Some(key))
+        })
+        .collect()
+}
+
+/// The tasks should have a chance to run before all events are dispatched, and
+/// the driver should not wait until then.
+#[test]
+fn many_events_in_batches() {
+    const COUNT: usize = 100;
+
+    let mut driver = Proactor::new().unwrap();
+    let mut ops = recv_many(&mut driver, COUNT);
+    let start = Instant::now();
+    let mut polls = 0;
+    let mut total = 0;
+    while total < COUNT {
+        driver.poll(Some(TIMEOUT)).unwrap();
+        polls += 1;
+        let mut completed = 0;
+        for (.., op) in &mut ops {
+            match op.take().map(|key| driver.pop(key)) {
+                Some(PushEntry::Ready(BufResult(res, _))) => {
+                    assert_eq!(res.unwrap(), 4);
+                    completed += 1;
+                }
+                Some(PushEntry::Pending(key)) => *op = Some(key),
+                None => {}
+            }
+        }
+        assert!(completed > 0 && completed < COUNT / 2);
+        total += completed;
+        // The fd of the driver may be not readable, so the caller shouldn't
+        // wait for it.
+        assert!(total == COUNT || driver.flush());
+    }
+    assert!(polls > 1);
+    assert!(start.elapsed() < TIMEOUT);
+    // Nothing is left.
+    assert!(!poll_now(&mut driver));
+}
+
+/// An op is cancelled after its event is reported, but before the event is
+/// dispatched. Then the event belongs to nobody, or to a new op.
+#[test]
+fn cancel_before_dispatched() {
+    let mut driver = Proactor::new().unwrap();
+    let mut ops = recv_many(&mut driver, 60);
+    driver.poll(Some(TIMEOUT)).unwrap();
+
+    let mut cancelled = 0;
+    let mut again = vec![];
+    for (i, (a, _, op)) in ops.iter_mut().enumerate() {
+        let PushEntry::Pending(key) = driver.pop(op.take().unwrap()) else {
+            continue;
+        };
+        assert!(driver.cancel(key).is_none());
+        cancelled += 1;
+        if i % 2 == 0 {
+            again.push(submit_or_ready(&mut driver, recv(a, 4)));
+        }
+    }
+    assert!(cancelled > 0);
+    for op in again {
+        let len = match op {
+            Ok(len) => len,
+            Err(key) => wait(&mut driver, key).unwrap(),
+        };
+        assert_eq!(len, 4);
+    }
+    while poll_now(&mut driver) {}
+}
+
+fn submit_or_ready<T: OpCode + 'static>(driver: &mut Proactor, op: T) -> Result<usize, Key<T>> {
+    match driver.push(op) {
+        PushEntry::Pending(key) => Err(key),
+        PushEntry::Ready(BufResult(res, _)) => Ok(res.unwrap()),
+    }
+}
+
+/// The failures should not be left to the next poll, when the fd may have been
+/// reused by another op.
+#[test]
+fn failed_changes_in_one_poll() {
+    let mut driver = Proactor::new().unwrap();
+    let _ops = recv_many(&mut driver, 40);
+    let bad = unsafe { BorrowedFd::borrow_raw(RawFd::MAX >> 8) };
+    let keys = (0..40)
+        .map(|_| submit(&mut driver, PollOnce::new(bad, Interest::Readable)))
+        .collect::<Vec<_>>();
+    driver.poll(Some(TIMEOUT)).unwrap();
+    for key in keys {
+        let PushEntry::Ready(BufResult(res, _)) = driver.pop(key) else {
+            panic!("the failure is not handled")
+        };
+        assert_eq!(res.unwrap_err().raw_os_error(), Some(libc::EBADF));
+    }
+}
+
 /// An op which makes the decision before it is pinned.
 struct UnpinnedOp {
     fd: SharedFd<Socket>,

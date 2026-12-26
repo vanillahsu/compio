@@ -24,6 +24,13 @@ const TAG_DELETE: usize = 2;
 /// The number of pending changes to look at when a registration is deleted.
 const MAX_DISARM_LOOKBACK: usize = 4;
 
+/// The number of events to dispatch in one poll.
+///
+/// The ops are performed when the events are dispatched. If there are many of
+/// them, the data received first is not in the cache any more when the tasks
+/// run at last, so leave the others to the next polls.
+const MAX_EVENTS_PER_POLL: usize = 16;
+
 /// The longest timeout passed to the kernel. macOS rejects timeouts of `2^31`
 /// seconds and above, so anything longer than this waits without a timeout.
 const MAX_TIMEOUT: Duration = Duration::from_secs(100_000_000);
@@ -143,6 +150,8 @@ pub(crate) struct Driver {
     notify: Arc<Notify>,
     changes: Vec<libc::kevent>,
     events: Vec<libc::kevent>,
+    /// The index of the first event in `events` that is not dispatched.
+    next_event: usize,
     slots: Vec<FdSlot>,
     pool: AsyncifyPool<CompletionQueue>,
     cancelled: Vec<Entry>,
@@ -193,6 +202,7 @@ impl Driver {
             notify,
             changes: Vec::with_capacity(cap),
             events: Vec::with_capacity(cap),
+            next_event: 0,
             slots: Vec::new(),
             pool,
             cancelled: Vec::new(),
@@ -394,6 +404,12 @@ impl Driver {
     /// Submit the pending changes without waiting. The caller may wait for the
     /// fd of the driver after that, so the kernel has to know all of them.
     pub fn flush(&mut self) -> bool {
+        if self.has_events() {
+            // The next poll won't wait, and the changes are submitted after all
+            // events are dispatched.
+            self.notify.reset();
+            return true;
+        }
         let mut need_poll = !self.submit_changes();
         // Pending completions don't make the fd of the driver readable.
         need_poll |= !self.cancelled.is_empty() || self.pool.has_completed();
@@ -421,8 +437,9 @@ impl Driver {
             return false;
         }
         let mut success = true;
-        for i in 0..self.events.len() {
-            let ev = self.events[i];
+        while self.has_events() {
+            let ev = self.events[self.next_event];
+            self.next_event += 1;
             if ev.data != 0 {
                 success &= self.handle_change_error(&ev);
             }
@@ -432,7 +449,9 @@ impl Driver {
 
     /// Submit the pending changes and wait for events.
     fn kevent(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        debug_assert!(!self.has_events());
         self.events.clear();
+        self.next_event = 0;
         // A failed change takes a place in the event list. If there's no place
         // left, the kernel fails the call and drops the changes behind it.
         self.events.reserve(self.changes.len());
@@ -598,7 +617,39 @@ impl Driver {
         }
     }
 
+    /// Whether some events are left by the last poll.
+    #[inline]
+    fn has_events(&self) -> bool {
+        self.next_event < self.events.len()
+    }
+
+    /// Dispatch at most [`MAX_EVENTS_PER_POLL`] events.
+    fn dispatch_events(&mut self) {
+        let mut count = 0;
+        while self.has_events() {
+            let ev = self.events[self.next_event];
+            // The rejected changes are always reported first. Handle all of
+            // them now, or they may fail a new op, whose fd is the same number.
+            if (ev.flags & libc::EV_ERROR) == 0 {
+                if count == MAX_EVENTS_PER_POLL {
+                    break;
+                }
+                count += 1;
+            }
+            // Skip the event even if the op panics.
+            self.next_event += 1;
+            self.dispatch(&ev);
+        }
+    }
+
     pub fn poll(&mut self, mut timeout: Option<Duration>) -> io::Result<()> {
+        if self.has_events() {
+            self.poll_completed();
+            self.dispatch_events();
+            self.notify.set_awake();
+            return Ok(());
+        }
+
         let timeout_is_some = timeout.is_some();
         let has_completed = !self.cancelled.is_empty() || self.pool.has_completed();
         let need_wait = !self.notify.reset();
@@ -621,11 +672,7 @@ impl Driver {
             return Err(io::Error::from_raw_os_error(libc::ETIMEDOUT));
         }
 
-        // Don't move the list out, or it is lost if an op panics.
-        for i in 0..self.events.len() {
-            let ev = self.events[i];
-            self.dispatch(&ev);
-        }
+        self.dispatch_events();
         // Clear the notification state to avoid empty loops.
         self.notify.set_awake();
         Ok(())
