@@ -445,7 +445,7 @@ impl Driver {
         let code = ev.data as i32;
         if code == libc::EPIPE {
             // The peer of the pipe is closed. The op will find it out.
-            self.dispatch_fd_event(fd, interest);
+            self.dispatch_fd_event(fd, interest, None);
             return false;
         }
         // None of the waiters could be woken by the kernel.
@@ -479,7 +479,9 @@ impl Driver {
         ready
     }
 
-    fn dispatch_fd_event(&mut self, fd: RawFd, interest: Interest) {
+    /// `readable` is the count of bytes to read reported by the kernel, or
+    /// [`None`] if it is unknown.
+    fn dispatch_fd_event(&mut self, fd: RawFd, interest: Interest, readable: Option<usize>) {
         let Some(slot) = self.slots.get_mut(fd as usize) else {
             return;
         };
@@ -507,7 +509,13 @@ impl Driver {
                 drop(op);
                 self.submit_all(key, args, true);
             }
-            Poll::Ready(res) => op.set_result(res),
+            Poll::Ready(res) => {
+                op.extra_mut().as_poll_mut().sock_nonempty = match (&res, readable) {
+                    (Ok(len), Some(readable)) => Some(*len < readable),
+                    _ => None,
+                };
+                op.set_result(res)
+            }
         }
     }
 
@@ -538,8 +546,12 @@ impl Driver {
                     self.handle_change_error(ev);
                 }
             }
-            libc::EVFILT_READ => self.dispatch_fd_event(ev.ident as _, Interest::Readable),
-            libc::EVFILT_WRITE => self.dispatch_fd_event(ev.ident as _, Interest::Writable),
+            libc::EVFILT_READ => {
+                // The next read doesn't need to wait if the peer is closed.
+                let readable = ((ev.flags & libc::EV_EOF) == 0).then_some(ev.data as usize);
+                self.dispatch_fd_event(ev.ident as _, Interest::Readable, readable)
+            }
+            libc::EVFILT_WRITE => self.dispatch_fd_event(ev.ident as _, Interest::Writable, None),
             _ => {}
         }
     }

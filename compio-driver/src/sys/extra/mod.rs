@@ -143,17 +143,6 @@ impl Extra {
         /// [`set_personality`]: Extra::set_personality
         get fn get_personality(&self) -> io::Result<Option<u16>> = |extra| Ok(extra.get_personality());
 
-        /// Checks whether the underlying socket has more data to be read.
-        ///
-        /// # Behaviour
-        ///
-        /// This method must be used only on `IO_URING`. The driver will try to check whether
-        /// the `IORING_CQE_F_SOCK_NONEMPTY` flag was set by the kernel for the CQE.
-        /// On other platforms, this will always return the [`Unsupported`] error.
-        ///
-        /// [`Unsupported`]: io::ErrorKind::Unsupported
-        get fn sock_nonempty(&self) -> io::Result<bool> = |extra| Ok(extra.sock_nonempty());
-
         /// Checks whether the kernel keeps the buffer of this completion for
         /// more completions.
         ///
@@ -208,6 +197,32 @@ impl Extra {
         ///
         /// [`Proactor::register_personality`]: crate::Proactor::register_personality
         set fn personality(&mut self, personality: u16) = |extra| extra.set_personality(personality);
+    }
+
+    /// Checks whether the underlying socket has more data to be read.
+    ///
+    /// # Behaviour
+    ///
+    /// On `io_uring` drivers, it checks whether the
+    /// `IORING_CQE_F_SOCK_NONEMPTY` flag was set by the kernel for the CQE. On
+    /// `polling` drivers with kqueue, it compares the length received with the
+    /// length reported by the event, and is only available if the operation has
+    /// waited for an event. Otherwise it returns the [`Unsupported`] error.
+    ///
+    /// [`Unsupported`]: io::ErrorKind::Unsupported
+    pub fn sock_nonempty(&self) -> io::Result<bool> {
+        #[cfg(io_uring)]
+        if let Some(extra) = self.try_as_iour() {
+            return Ok(extra.sock_nonempty());
+        }
+        #[cfg(kqueue)]
+        if let Some(nonempty) = self.as_poll().sock_nonempty {
+            return Ok(nonempty);
+        }
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "the state of the socket is unknown",
+        ))
     }
 }
 

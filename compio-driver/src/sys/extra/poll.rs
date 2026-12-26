@@ -4,6 +4,10 @@ use crate::{WaitArg, sys::pal::*};
 #[derive(Debug)]
 pub(in crate::sys) struct Extra {
     pub track: Multi<Track>,
+    /// Whether there is more data to read after the op completes. It is unknown
+    /// if the op hasn't waited for an event.
+    #[cfg(kqueue)]
+    pub sock_nonempty: Option<bool>,
 }
 
 pub(in crate::sys) use Extra as PollExtra;
@@ -12,6 +16,8 @@ impl Extra {
     pub fn new() -> Self {
         Self {
             track: Multi::new(),
+            #[cfg(kqueue)]
+            sock_nonempty: None,
         }
     }
 

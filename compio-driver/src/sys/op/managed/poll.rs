@@ -1,5 +1,5 @@
 use super::fallback::*;
-use crate::{Decision, OpType, PollOpCode as OpCode, op::RecvMsgControl, sys::prelude::*};
+use crate::{AsSocketState, Decision, OpType, PollOpCode as OpCode, op::RecvMsgControl, sys::prelude::*};
 
 unsafe impl<S: AsFd> OpCode for ReadManaged<S> {
     type Control = ();
@@ -37,7 +37,7 @@ unsafe impl<S: AsFd> OpCode for ReadManagedAt<S> {
     }
 }
 
-unsafe impl<S: AsFd> OpCode for RecvManaged<S> {
+unsafe impl<S: AsSocketState> OpCode for RecvManaged<S> {
     type Control = ();
 
     fn pre_submit(&mut self, control: &mut Self::Control) -> io::Result<Decision> {
@@ -50,6 +50,15 @@ unsafe impl<S: AsFd> OpCode for RecvManaged<S> {
 
     fn operate(&mut self, control: &mut Self::Control) -> Poll<io::Result<usize>> {
         self.op.operate(control)
+    }
+
+    unsafe fn set_result(
+        &mut self,
+        control: &mut Self::Control,
+        res: &io::Result<usize>,
+        extra: &crate::Extra,
+    ) {
+        unsafe { self.op.set_result(control, res, extra) }
     }
 }
 

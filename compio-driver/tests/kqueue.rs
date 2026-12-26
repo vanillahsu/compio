@@ -4,10 +4,12 @@
 #![cfg(kqueue)]
 
 use std::{
+    cell::Cell,
     fs::File,
     io::{self, Write},
+    net::UdpSocket,
     os::{
-        fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd},
+        fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd},
         unix::net::UnixStream,
     },
     panic::{AssertUnwindSafe, catch_unwind},
@@ -17,19 +19,47 @@ use std::{
 
 use compio_buf::BufResult;
 use compio_driver::{
-    Decision, Key, OpCode, OpType, PollOpCode, Proactor, PushEntry, SharedFd,
+    AsSocketState, Decision, Extra, Key, OpCode, OpType, PollOpCode, Proactor, PushEntry, SharedFd,
     op::{Asyncify, Interest, PollOnce, Read, Recv, RecvFlags},
 };
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
-fn pair() -> (SharedFd<UnixStream>, UnixStream) {
+/// A socket which remembers whether it is drained by the last receive.
+struct Socket {
+    inner: OwnedFd,
+    drained: Cell<bool>,
+}
+
+impl AsFd for Socket {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.inner.as_fd()
+    }
+}
+
+impl AsSocketState for Socket {
+    fn recv_poll_first(&self) -> bool {
+        self.drained.get()
+    }
+
+    fn set_recv(&self, extra: &Extra) {
+        if let Ok(nonempty) = extra.sock_nonempty() {
+            self.drained.set(!nonempty);
+        }
+    }
+}
+
+fn pair() -> (SharedFd<Socket>, UnixStream) {
     let (a, b) = UnixStream::pair().unwrap();
     a.set_nonblocking(true).unwrap();
+    let a = Socket {
+        inner: a.into(),
+        drained: Cell::new(false),
+    };
     (SharedFd::new(a), b)
 }
 
-fn recv(fd: &SharedFd<UnixStream>, len: usize) -> Recv<Vec<u8>, SharedFd<UnixStream>> {
+fn recv(fd: &SharedFd<Socket>, len: usize) -> Recv<Vec<u8>, SharedFd<Socket>> {
     Recv::new(fd.clone(), Vec::with_capacity(len), RecvFlags::empty())
 }
 
@@ -134,6 +164,17 @@ fn cancel_one_of_waiters() {
     assert_eq!(wait(&mut driver, key).unwrap(), 4);
 }
 
+/// A fd without any state.
+struct Stateless<'a>(BorrowedFd<'a>);
+
+impl AsFd for Stateless<'_> {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0
+    }
+}
+
+impl AsSocketState for Stateless<'_> {}
+
 /// The fd is not attached to the driver, which is allowed for polling.
 #[test]
 fn reuse_fd_without_attach() {
@@ -146,7 +187,7 @@ fn reuse_fd_without_attach() {
         let (a, mut b) = pair();
         // It closes the fd used in the last iteration.
         assert_eq!(unsafe { libc::dup2(a.as_raw_fd(), raw) }, raw);
-        let fd = unsafe { BorrowedFd::borrow_raw(raw) };
+        let fd = Stateless(unsafe { BorrowedFd::borrow_raw(raw) });
         let op = Recv::new(fd, Vec::<u8>::with_capacity(4), RecvFlags::empty());
         let key = submit(&mut driver, op);
         b.write_all(&[0; 4]).unwrap();
@@ -233,7 +274,7 @@ fn blocking_op_completes_while_waiting() {
     assert!(matches!(driver.pop(key), PushEntry::Ready(_)));
 }
 
-struct PanicOp(SharedFd<UnixStream>);
+struct PanicOp(SharedFd<Socket>);
 
 unsafe impl PollOpCode for PanicOp {
     type Control = ();
@@ -293,4 +334,77 @@ fn huge_timeout() {
         driver.poll(Some(timeout)).unwrap();
         assert!(matches!(driver.pop(key), PushEntry::Ready(_)));
     }
+}
+
+#[test]
+fn recv_waits_first_if_drained() {
+    let mut driver = Proactor::new().unwrap();
+    let (a, mut b) = pair();
+
+    // There is more data to read.
+    let key = submit(&mut driver, recv(&a, 4));
+    b.write_all(&[0; 6]).unwrap();
+    assert_eq!(wait(&mut driver, key).unwrap(), 4);
+    assert!(!a.drained.get());
+    assert!(matches!(
+        driver.push(recv(&a, 4)),
+        PushEntry::Ready(BufResult(Ok(2), _))
+    ));
+
+    // All data is read, even if the buffer is full.
+    let key = submit(&mut driver, recv(&a, 4));
+    b.write_all(&[0; 4]).unwrap();
+    assert_eq!(wait(&mut driver, key).unwrap(), 4);
+    assert!(a.drained.get());
+
+    // The data is not lost if it comes before the next op.
+    b.write_all(&[0; 4]).unwrap();
+    assert_eq!(run(&mut driver, recv(&a, 4)).unwrap(), 4);
+    assert!(a.drained.get());
+
+    // An empty buffer doesn't need any data.
+    assert!(matches!(
+        driver.push(recv(&a, 0)),
+        PushEntry::Ready(BufResult(Ok(0), _))
+    ));
+
+    drop(b);
+    assert_eq!(run(&mut driver, recv(&a, 4)).unwrap(), 0);
+}
+
+#[test]
+fn peek_does_not_drain() {
+    let mut driver = Proactor::new().unwrap();
+    let (a, mut b) = pair();
+    let peek = Recv::new(a.clone(), Vec::<u8>::with_capacity(4), RecvFlags::PEEK);
+    let key = submit(&mut driver, peek);
+    b.write_all(&[0; 4]).unwrap();
+    assert_eq!(wait(&mut driver, key).unwrap(), 4);
+    assert!(!a.drained.get());
+    assert!(matches!(
+        driver.push(recv(&a, 4)),
+        PushEntry::Ready(BufResult(Ok(4), _))
+    ));
+}
+
+/// An empty datagram has no bytes to read, but it should complete the op.
+#[test]
+fn empty_datagram_after_drained() {
+    let mut driver = Proactor::new().unwrap();
+    let a = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let b = UdpSocket::bind("127.0.0.1:0").unwrap();
+    b.connect(a.local_addr().unwrap()).unwrap();
+    a.set_nonblocking(true).unwrap();
+    let a = SharedFd::new(Socket {
+        inner: a.into(),
+        drained: Cell::new(true),
+    });
+
+    b.send(&[]).unwrap();
+    assert_eq!(run(&mut driver, recv(&a, 4)).unwrap(), 0);
+
+    a.drained.set(true);
+    let key = submit(&mut driver, recv(&a, 4));
+    b.send(&[]).unwrap();
+    assert_eq!(wait(&mut driver, key).unwrap(), 0);
 }

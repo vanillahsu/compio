@@ -62,8 +62,14 @@ cfg_select! {
         #[path = "windows.rs"]
         mod sys;
     }
-    target_os = "linux" => {
-        #[path = "linux.rs"]
+    // Platforms whose driver may report the state of the socket.
+    any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_vendor = "apple"
+    ) => {
+        #[path = "unix.rs"]
         mod sys;
     }
     _ => {

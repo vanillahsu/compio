@@ -1,7 +1,7 @@
 use Interest::*;
 use rustix::net::sockopt::socket_error;
 
-use crate::{PollOpCode as OpCode, op::*, sys::driver::*};
+use crate::{AsSocketState, PollOpCode as OpCode, op::*, sys::driver::*};
 
 unsafe impl OpCode for CreateSocket {
     type Control = ();
@@ -96,11 +96,18 @@ unsafe impl<S: AsFd> OpCode for Connect<S> {
     }
 }
 
-unsafe impl<T: IoBufMut, S: AsFd> OpCode for Recv<T, S> {
+unsafe impl<T: IoBufMut, S: AsSocketState> OpCode for Recv<T, S> {
     type Control = ();
 
     fn pre_submit(&mut self, _: &mut Self::Control) -> io::Result<Decision> {
-        decide(self.fd.as_fd().as_raw_fd(), Readable, || self.call())
+        let fd = self.fd.as_fd().as_raw_fd();
+        // Don't try if it is known to fail. The event is reported immediately if
+        // there is new data. With flags or an empty buffer, the call may succeed
+        // on an empty socket.
+        if self.flags.is_empty() && self.buffer.buf_capacity() > 0 && self.fd.recv_poll_first() {
+            return Ok(Decision::wait_for(fd, Readable));
+        }
+        decide(fd, Readable, || self.call())
     }
 
     fn op_type(&mut self, _: &mut Self::Control) -> Option<OpType> {
@@ -109,6 +116,18 @@ unsafe impl<T: IoBufMut, S: AsFd> OpCode for Recv<T, S> {
 
     fn operate(&mut self, _: &mut Self::Control) -> Poll<io::Result<usize>> {
         poll_io(|| self.call())
+    }
+
+    unsafe fn set_result(
+        &mut self,
+        _: &mut Self::Control,
+        _: &io::Result<usize>,
+        extra: &crate::Extra,
+    ) {
+        // The data may be still there with flags, such as `MSG_PEEK`.
+        if self.flags.is_empty() {
+            self.fd.set_recv(extra);
+        }
     }
 }
 
