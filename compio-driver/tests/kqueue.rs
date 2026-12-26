@@ -21,8 +21,8 @@ use compio_buf::BufResult;
 use compio_driver::{
     AsSocketState, Decision, Extra, Key, OpCode, OpType, PollOpCode, Proactor, PushEntry, SharedFd,
     op::{
-        Asyncify, Interest, PollOnce, Read, Recv, RecvFlags, Send, SendFlags, SendVectored,
-        Write as WriteOp, WriteVectored,
+        Asyncify, Interest, PollOnce, Read, Recv, RecvFlags, RecvVectored, Send, SendFlags,
+        SendVectored, Write as WriteOp, WriteVectored,
     },
 };
 
@@ -560,6 +560,41 @@ fn close_peer_of_full_socket() {
 
     a.full.set(true);
     run(&mut driver, send(&a, 4)).unwrap_err();
+}
+
+#[test]
+fn recv_vectored_waits_first_if_drained() {
+    fn op(fd: &SharedFd<Socket>, len: usize) -> RecvVectored<[Vec<u8>; 2], SharedFd<Socket>> {
+        let bufs = [Vec::with_capacity(len / 2), Vec::with_capacity(len / 2)];
+        RecvVectored::new(fd.clone(), bufs, RecvFlags::empty())
+    }
+
+    let mut driver = Proactor::new().unwrap();
+    let (a, mut b) = pair();
+
+    // There may be more data if both buffers are full.
+    let key = submit(&mut driver, op(&a, 4));
+    b.write_all(&[0; 6]).unwrap();
+    assert_eq!(wait(&mut driver, key).unwrap(), 4);
+    assert!(!a.drained.get());
+    assert!(matches!(
+        driver.push(op(&a, 4)),
+        PushEntry::Ready(BufResult(Ok(2), _))
+    ));
+
+    // A short read drains the socket, even if the first buffer is full.
+    let key = submit(&mut driver, op(&a, 8));
+    b.write_all(&[0; 6]).unwrap();
+    assert_eq!(wait(&mut driver, key).unwrap(), 6);
+    assert!(a.drained.get());
+
+    // The data is not lost if it comes before the next op.
+    b.write_all(&[0; 6]).unwrap();
+    let key = submit(&mut driver, op(&a, 8));
+    assert_eq!(wait(&mut driver, key).unwrap(), 6);
+
+    drop(b);
+    assert_eq!(run(&mut driver, op(&a, 8)).unwrap(), 0);
 }
 
 fn pipe(nonblocking: bool) -> (File, SharedFd<OwnedFd>) {

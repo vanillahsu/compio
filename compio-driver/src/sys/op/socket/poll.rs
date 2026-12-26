@@ -110,15 +110,34 @@ unsafe impl<S: AsFd> OpCode for Connect<S> {
     }
 }
 
+/// Whether a receive should wait for an event first, because it is known to
+/// fail. The event is reported immediately if there is new data.
+///
+/// With flags or an empty buffer, the call may succeed on an empty socket.
+fn recv_waits_first(fd: &impl AsSocketState, flags: RecvFlags, capacity: usize) -> bool {
+    flags.is_empty() && capacity > 0 && fd.recv_poll_first()
+}
+
+/// Whether there is more data after receiving `len` bytes, when the kernel
+/// reported `readable` bytes before.
+#[cfg(kqueue)]
+fn recv_nonempty(flags: RecvFlags, capacity: usize, len: usize, readable: usize) -> Option<bool> {
+    // The data may be still there with flags, such as `MSG_PEEK`.
+    if !flags.is_empty() {
+        return None;
+    }
+    // More data may come after the event, so `readable` alone doesn't prove
+    // that the socket is empty, but a short read does. `readable` is for
+    // datagrams, which are always short.
+    Some(len == capacity || len < readable)
+}
+
 unsafe impl<T: IoBufMut, S: AsSocketState> OpCode for Recv<T, S> {
     type Control = ();
 
     fn pre_submit(&mut self, _: &mut Self::Control) -> io::Result<Decision> {
         let fd = self.fd.as_fd().as_raw_fd();
-        // Don't try if it is known to fail. The event is reported immediately if
-        // there is new data. With flags or an empty buffer, the call may succeed
-        // on an empty socket.
-        if self.flags.is_empty() && self.buffer.buf_capacity() > 0 && self.fd.recv_poll_first() {
+        if recv_waits_first(&self.fd, self.flags, self.buffer.buf_capacity()) {
             return Ok(Decision::wait_for(fd, Readable));
         }
         decide(fd, Readable, || self.call())
@@ -134,14 +153,7 @@ unsafe impl<T: IoBufMut, S: AsSocketState> OpCode for Recv<T, S> {
 
     #[cfg(kqueue)]
     fn sock_nonempty(&mut self, len: usize, readable: usize) -> Option<bool> {
-        // The data may be still there with flags, such as `MSG_PEEK`.
-        if !self.flags.is_empty() {
-            return None;
-        }
-        // More data may come after the event, so `readable` alone doesn't prove
-        // that the socket is empty, but a short read does. `readable` is for
-        // datagrams, which are always short.
-        Some(len == self.buffer.buf_capacity() || len < readable)
+        recv_nonempty(self.flags, self.buffer.buf_capacity(), len, readable)
     }
 
     unsafe fn set_result(
@@ -218,7 +230,7 @@ impl<S: AsFd> RecvFromHeader<S> {
     }
 }
 
-unsafe impl<T: IoVectoredBufMut, S: AsFd> OpCode for RecvVectored<T, S> {
+unsafe impl<T: IoVectoredBufMut, S: AsSocketState> OpCode for RecvVectored<T, S> {
     type Control = RecvVectoredControl;
 
     unsafe fn init(&mut self, ctrl: &mut Self::Control) {
@@ -226,7 +238,11 @@ unsafe impl<T: IoVectoredBufMut, S: AsFd> OpCode for RecvVectored<T, S> {
     }
 
     fn pre_submit(&mut self, control: &mut Self::Control) -> io::Result<Decision> {
-        decide(self.fd.as_fd().as_raw_fd(), Readable, || self.call(control))
+        let fd = self.fd.as_fd().as_raw_fd();
+        if recv_waits_first(&self.fd, self.flags, self.buffer.total_capacity()) {
+            return Ok(Decision::wait_for(fd, Readable));
+        }
+        decide(fd, Readable, || self.call(control))
     }
 
     fn op_type(&mut self, _: &mut Self::Control) -> Option<OpType> {
@@ -235,6 +251,20 @@ unsafe impl<T: IoVectoredBufMut, S: AsFd> OpCode for RecvVectored<T, S> {
 
     fn operate(&mut self, control: &mut Self::Control) -> Poll<io::Result<usize>> {
         poll_io(|| self.call(control))
+    }
+
+    #[cfg(kqueue)]
+    fn sock_nonempty(&mut self, len: usize, readable: usize) -> Option<bool> {
+        recv_nonempty(self.flags, self.buffer.total_capacity(), len, readable)
+    }
+
+    unsafe fn set_result(
+        &mut self,
+        _: &mut Self::Control,
+        _: &io::Result<usize>,
+        extra: &crate::Extra,
+    ) {
+        self.fd.set_recv(extra);
     }
 }
 
