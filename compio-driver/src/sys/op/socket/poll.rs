@@ -118,16 +118,25 @@ unsafe impl<T: IoBufMut, S: AsSocketState> OpCode for Recv<T, S> {
         poll_io(|| self.call())
     }
 
+    #[cfg(kqueue)]
+    fn sock_nonempty(&mut self, len: usize, readable: usize) -> Option<bool> {
+        // The data may be still there with flags, such as `MSG_PEEK`.
+        if !self.flags.is_empty() {
+            return None;
+        }
+        // More data may come after the event, so `readable` alone doesn't prove
+        // that the socket is empty, but a short read does. `readable` is for
+        // datagrams, which are always short.
+        Some(len == self.buffer.buf_capacity() || len < readable)
+    }
+
     unsafe fn set_result(
         &mut self,
         _: &mut Self::Control,
         _: &io::Result<usize>,
         extra: &crate::Extra,
     ) {
-        // The data may be still there with flags, such as `MSG_PEEK`.
-        if self.flags.is_empty() {
-            self.fd.set_recv(extra);
-        }
+        self.fd.set_recv(extra);
     }
 }
 

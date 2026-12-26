@@ -52,6 +52,11 @@ unsafe impl<S: AsSocketState> OpCode for RecvManaged<S> {
         self.op.operate(control)
     }
 
+    #[cfg(kqueue)]
+    fn sock_nonempty(&mut self, len: usize, readable: usize) -> Option<bool> {
+        self.op.sock_nonempty(len, readable)
+    }
+
     unsafe fn set_result(
         &mut self,
         control: &mut Self::Control,

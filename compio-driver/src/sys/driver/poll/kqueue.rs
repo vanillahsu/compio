@@ -510,10 +510,10 @@ impl Driver {
                 self.submit_all(key, args, true);
             }
             Poll::Ready(res) => {
-                op.extra_mut().as_poll_mut().sock_nonempty = match (&res, readable) {
-                    (Ok(len), Some(readable)) => Some(*len < readable),
-                    _ => None,
-                };
+                if let (Ok(len), Some(readable)) = (&res, readable) {
+                    let nonempty = op.carrier.sock_nonempty(*len, readable);
+                    op.extra_mut().as_poll_mut().sock_nonempty = nonempty;
+                }
                 op.set_result(res)
             }
         }

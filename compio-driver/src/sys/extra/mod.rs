@@ -205,9 +205,10 @@ impl Extra {
     ///
     /// On `io_uring` drivers, it checks whether the
     /// `IORING_CQE_F_SOCK_NONEMPTY` flag was set by the kernel for the CQE. On
-    /// `polling` drivers with kqueue, it compares the length received with the
-    /// length reported by the event, and is only available if the operation has
-    /// waited for an event. Otherwise it returns the [`Unsupported`] error.
+    /// `polling` drivers with kqueue, the socket is empty if the data received
+    /// doesn't fill the buffer. It is only available for `Recv` and
+    /// `RecvManaged` without flags, if the operation has waited for an event.
+    /// Otherwise it returns the [`Unsupported`] error.
     ///
     /// [`Unsupported`]: io::ErrorKind::Unsupported
     pub fn sock_nonempty(&self) -> io::Result<bool> {

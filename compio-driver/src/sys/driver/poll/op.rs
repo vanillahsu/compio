@@ -82,6 +82,16 @@ pub unsafe trait OpCode {
     /// [`Poll::Ready`].
     fn operate(&mut self, _: &mut Self::Control) -> Poll<io::Result<usize>>;
 
+    /// Whether there is more data to read from the socket after
+    /// [`OpCode::operate`] returns `len`, or [`None`] if it is unknown.
+    /// `readable` is the count of bytes reported by the event, which is a
+    /// snapshot before the operation.
+    #[cfg(kqueue)]
+    fn sock_nonempty(&mut self, len: usize, readable: usize) -> Option<bool> {
+        let _ = (len, readable);
+        None
+    }
+
     /// Set the result when it completes.
     /// The operation stores the result and is responsible to release it if
     /// the operation is cancelled.
@@ -102,6 +112,8 @@ pub(crate) trait Carry {
     fn pre_submit(&mut self) -> io::Result<Decision>;
     fn op_type(&mut self) -> Option<OpType>;
     fn operate(&mut self) -> Poll<io::Result<usize>>;
+    #[cfg(kqueue)]
+    fn sock_nonempty(&mut self, len: usize, readable: usize) -> Option<bool>;
     unsafe fn set_result(&mut self, _: &io::Result<usize>, _: &crate::Extra);
 }
 
@@ -131,6 +143,12 @@ impl<T: crate::OpCode> Carry for Carrier<T> {
     fn operate(&mut self) -> Poll<io::Result<usize>> {
         let (op, control) = self.as_poll();
         op.operate(control)
+    }
+
+    #[cfg(kqueue)]
+    fn sock_nonempty(&mut self, len: usize, readable: usize) -> Option<bool> {
+        let (op, _) = self.as_poll();
+        OpCode::sock_nonempty(op, len, readable)
     }
 
     unsafe fn set_result(&mut self, res: &io::Result<usize>, extra: &crate::Extra) {

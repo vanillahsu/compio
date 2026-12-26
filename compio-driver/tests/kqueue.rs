@@ -10,7 +10,7 @@ use std::{
     net::UdpSocket,
     os::{
         fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd},
-        unix::net::UnixStream,
+        unix::net::{UnixDatagram, UnixStream},
     },
     panic::{AssertUnwindSafe, catch_unwind},
     task::Poll,
@@ -351,16 +351,32 @@ fn recv_waits_first_if_drained() {
         PushEntry::Ready(BufResult(Ok(2), _))
     ));
 
-    // All data is read, even if the buffer is full.
+    // There may be more data if the buffer is full.
     let key = submit(&mut driver, recv(&a, 4));
+    b.write_all(&[0; 4]).unwrap();
+    assert_eq!(wait(&mut driver, key).unwrap(), 4);
+    assert!(!a.drained.get());
+
+    // A short read drains the socket.
+    let key = submit(&mut driver, recv(&a, 8));
     b.write_all(&[0; 4]).unwrap();
     assert_eq!(wait(&mut driver, key).unwrap(), 4);
     assert!(a.drained.get());
 
     // The data is not lost if it comes before the next op.
     b.write_all(&[0; 4]).unwrap();
-    assert_eq!(run(&mut driver, recv(&a, 4)).unwrap(), 4);
+    assert_eq!(run(&mut driver, recv(&a, 8)).unwrap(), 4);
     assert!(a.drained.get());
+
+    // The state is updated when a buffer is filled after waiting first.
+    b.write_all(&[0; 8]).unwrap();
+    assert_eq!(run(&mut driver, recv(&a, 4)).unwrap(), 4);
+    assert!(!a.drained.get());
+    assert!(matches!(
+        driver.push(recv(&a, 8)),
+        PushEntry::Ready(BufResult(Ok(4), _))
+    ));
+    a.drained.set(true);
 
     // An empty buffer doesn't need any data.
     assert!(matches!(
@@ -376,7 +392,7 @@ fn recv_waits_first_if_drained() {
 fn peek_does_not_drain() {
     let mut driver = Proactor::new().unwrap();
     let (a, mut b) = pair();
-    let peek = Recv::new(a.clone(), Vec::<u8>::with_capacity(4), RecvFlags::PEEK);
+    let peek = Recv::new(a.clone(), Vec::<u8>::with_capacity(8), RecvFlags::PEEK);
     let key = submit(&mut driver, peek);
     b.write_all(&[0; 4]).unwrap();
     assert_eq!(wait(&mut driver, key).unwrap(), 4);
@@ -407,4 +423,25 @@ fn empty_datagram_after_drained() {
     let key = submit(&mut driver, recv(&a, 4));
     b.send(&[]).unwrap();
     assert_eq!(wait(&mut driver, key).unwrap(), 0);
+}
+
+/// The bytes of all datagrams are reported, but one is received at a time.
+#[test]
+fn short_datagram_does_not_drain() {
+    let mut driver = Proactor::new().unwrap();
+    let (a, b) = UnixDatagram::pair().unwrap();
+    a.set_nonblocking(true).unwrap();
+    let a = SharedFd::new(Socket {
+        inner: a.into(),
+        drained: Cell::new(true),
+    });
+
+    b.send(&[0; 4]).unwrap();
+    b.send(&[0; 4]).unwrap();
+    assert_eq!(run(&mut driver, recv(&a, 16)).unwrap(), 4);
+    assert!(!a.drained.get());
+    assert!(matches!(
+        driver.push(recv(&a, 16)),
+        PushEntry::Ready(BufResult(Ok(4), _))
+    ));
 }
