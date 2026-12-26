@@ -392,13 +392,17 @@ fn recv_waits_first_if_drained() {
         driver.push(recv(&a, 8)),
         PushEntry::Ready(BufResult(Ok(4), _))
     ));
-    a.drained.set(true);
 
-    // An empty buffer doesn't need any data.
+    // An empty buffer doesn't need any data, so it is always tried. There
+    // should be some data, because it fails with EAGAIN on an empty Unix socket
+    // since FreeBSD 15.
+    b.write_all(&[0; 4]).unwrap();
+    a.drained.set(true);
     assert!(matches!(
         driver.push(recv(&a, 0)),
         PushEntry::Ready(BufResult(Ok(0), _))
     ));
+    assert_eq!(run(&mut driver, recv(&a, 8)).unwrap(), 4);
 
     drop(b);
     assert_eq!(run(&mut driver, recv(&a, 4)).unwrap(), 0);
