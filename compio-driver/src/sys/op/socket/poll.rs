@@ -140,11 +140,53 @@ unsafe impl<T: IoBufMut, S: AsSocketState> OpCode for Recv<T, S> {
     }
 }
 
-unsafe impl<T: IoBuf, S: AsFd> OpCode for Send<T, S> {
+/// Whether a send of `len` bytes tells if the socket is full, and should wait
+/// for an event first if it is.
+///
+/// An empty send succeeds on a full socket, and out-of-band data may be sent
+/// beyond the limit of the buffer. It is only used with kqueue, because a failed
+/// send is expensive on some BSDs: FreeBSD 15 copies the data before checking
+/// the space of a Unix stream socket.
+fn tracks_full(flags: SendFlags, len: usize) -> bool {
+    cfg!(kqueue) && len > 0 && !flags.contains(SendFlags::OOB)
+}
+
+/// Remember whether the socket is full. A short send proves that it was.
+fn update_full(fd: &impl AsSocketState, flags: SendFlags, len: usize, res: &io::Result<usize>) {
+    if let Ok(sent) = res
+        && tracks_full(flags, len)
+    {
+        fd.set_send_full(*sent < len);
+    }
+}
+
+impl<T: IoBuf, S: AsSocketState> Send<T, S> {
+    fn send(&mut self) -> io::Result<usize> {
+        let res = self.call();
+        update_full(&self.fd, self.flags, self.buffer.buf_len(), &res);
+        res
+    }
+}
+
+impl<T: IoVectoredBuf, S: AsSocketState> SendVectored<T, S> {
+    fn send(&mut self, control: &mut SendVectoredControl) -> io::Result<usize> {
+        let res = self.call(control);
+        update_full(&self.fd, self.flags, self.buffer.total_len(), &res);
+        res
+    }
+}
+
+unsafe impl<T: IoBuf, S: AsSocketState> OpCode for Send<T, S> {
     type Control = ();
 
     fn pre_submit(&mut self, _: &mut Self::Control) -> io::Result<Decision> {
-        decide(self.fd.as_fd().as_raw_fd(), Writable, || self.call())
+        let fd = self.fd.as_fd().as_raw_fd();
+        // Don't try if it is known to fail. The event is reported immediately if
+        // there is space now.
+        if tracks_full(self.flags, self.buffer.buf_len()) && self.fd.send_poll_first() {
+            return Ok(Decision::wait_for(fd, Writable));
+        }
+        decide(fd, Writable, || self.send())
     }
 
     fn op_type(&mut self, _: &mut Self::Control) -> Option<OpType> {
@@ -152,7 +194,7 @@ unsafe impl<T: IoBuf, S: AsFd> OpCode for Send<T, S> {
     }
 
     fn operate(&mut self, _: &mut Self::Control) -> Poll<io::Result<usize>> {
-        poll_io(|| self.call())
+        poll_io(|| self.send())
     }
 }
 
@@ -182,7 +224,7 @@ unsafe impl<T: IoVectoredBufMut, S: AsFd> OpCode for RecvVectored<T, S> {
     }
 }
 
-unsafe impl<T: IoVectoredBuf, S: AsFd> OpCode for SendVectored<T, S> {
+unsafe impl<T: IoVectoredBuf, S: AsSocketState> OpCode for SendVectored<T, S> {
     type Control = SendVectoredControl;
 
     unsafe fn init(&mut self, ctrl: &mut Self::Control) {
@@ -190,7 +232,11 @@ unsafe impl<T: IoVectoredBuf, S: AsFd> OpCode for SendVectored<T, S> {
     }
 
     fn pre_submit(&mut self, control: &mut Self::Control) -> io::Result<Decision> {
-        decide(self.fd.as_fd().as_raw_fd(), Writable, || self.call(control))
+        let fd = self.fd.as_fd().as_raw_fd();
+        if tracks_full(self.flags, self.buffer.total_len()) && self.fd.send_poll_first() {
+            return Ok(Decision::wait_for(fd, Writable));
+        }
+        decide(fd, Writable, || self.send(control))
     }
 
     fn op_type(&mut self, _: &mut Self::Control) -> Option<OpType> {
@@ -198,7 +244,7 @@ unsafe impl<T: IoVectoredBuf, S: AsFd> OpCode for SendVectored<T, S> {
     }
 
     fn operate(&mut self, control: &mut Self::Control) -> Poll<io::Result<usize>> {
-        poll_io(|| self.call(control))
+        poll_io(|| self.send(control))
     }
 }
 

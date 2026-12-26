@@ -25,6 +25,12 @@ pub trait AsSocketState: AsFd {
         false
     }
 
+    /// Whether the socket is known to be full, so that a send should wait for it
+    /// to be writable before its first attempt.
+    fn send_poll_first(&self) -> bool {
+        false
+    }
+
     /// Update the state from a receive completion.
     fn set_recv(&self, extra: &Extra) {
         let _ = extra;
@@ -33,6 +39,11 @@ pub trait AsSocketState: AsFd {
     /// Same as [`AsSocketState::set_recv`], for accept.
     fn set_accept(&self, extra: &Extra) {
         let _ = extra;
+    }
+
+    /// Update whether the socket is full after a send.
+    fn set_send_full(&self, full: bool) {
+        let _ = full;
     }
 }
 
@@ -51,6 +62,14 @@ impl<T: AsSocketState> AsSocketState for crate::SharedFd<T> {
 
     fn set_accept(&self, extra: &Extra) {
         (**self).set_accept(extra)
+    }
+
+    fn send_poll_first(&self) -> bool {
+        (**self).send_poll_first()
+    }
+
+    fn set_send_full(&self, full: bool) {
+        (**self).set_send_full(full)
     }
 }
 

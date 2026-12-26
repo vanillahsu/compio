@@ -6,7 +6,7 @@
 use std::{
     cell::Cell,
     fs::File,
-    io::{self, Write},
+    io::{self, Read as _, Write},
     net::UdpSocket,
     os::{
         fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd},
@@ -20,15 +20,27 @@ use std::{
 use compio_buf::BufResult;
 use compio_driver::{
     AsSocketState, Decision, Extra, Key, OpCode, OpType, PollOpCode, Proactor, PushEntry, SharedFd,
-    op::{Asyncify, Interest, PollOnce, Read, Recv, RecvFlags},
+    op::{Asyncify, Interest, PollOnce, Read, Recv, RecvFlags, Send, SendFlags, SendVectored},
 };
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
-/// A socket which remembers whether it is drained by the last receive.
+/// A socket which remembers whether it is drained by the last receive, and
+/// whether it is filled by the last send.
 struct Socket {
     inner: OwnedFd,
     drained: Cell<bool>,
+    full: Cell<bool>,
+}
+
+impl Socket {
+    fn new(inner: impl Into<OwnedFd>, drained: bool) -> SharedFd<Self> {
+        SharedFd::new(Self {
+            inner: inner.into(),
+            drained: Cell::new(drained),
+            full: Cell::new(false),
+        })
+    }
 }
 
 impl AsFd for Socket {
@@ -47,16 +59,20 @@ impl AsSocketState for Socket {
             self.drained.set(!nonempty);
         }
     }
+
+    fn send_poll_first(&self) -> bool {
+        self.full.get()
+    }
+
+    fn set_send_full(&self, full: bool) {
+        self.full.set(full);
+    }
 }
 
 fn pair() -> (SharedFd<Socket>, UnixStream) {
     let (a, b) = UnixStream::pair().unwrap();
     a.set_nonblocking(true).unwrap();
-    let a = Socket {
-        inner: a.into(),
-        drained: Cell::new(false),
-    };
-    (SharedFd::new(a), b)
+    (Socket::new(a, false), b)
 }
 
 fn recv(fd: &SharedFd<Socket>, len: usize) -> Recv<Vec<u8>, SharedFd<Socket>> {
@@ -411,10 +427,7 @@ fn empty_datagram_after_drained() {
     let b = UdpSocket::bind("127.0.0.1:0").unwrap();
     b.connect(a.local_addr().unwrap()).unwrap();
     a.set_nonblocking(true).unwrap();
-    let a = SharedFd::new(Socket {
-        inner: a.into(),
-        drained: Cell::new(true),
-    });
+    let a = Socket::new(a, true);
 
     b.send(&[]).unwrap();
     assert_eq!(run(&mut driver, recv(&a, 4)).unwrap(), 0);
@@ -431,10 +444,7 @@ fn short_datagram_does_not_drain() {
     let mut driver = Proactor::new().unwrap();
     let (a, b) = UnixDatagram::pair().unwrap();
     a.set_nonblocking(true).unwrap();
-    let a = SharedFd::new(Socket {
-        inner: a.into(),
-        drained: Cell::new(true),
-    });
+    let a = Socket::new(a, true);
 
     b.send(&[0; 4]).unwrap();
     b.send(&[0; 4]).unwrap();
@@ -444,4 +454,103 @@ fn short_datagram_does_not_drain() {
         driver.push(recv(&a, 16)),
         PushEntry::Ready(BufResult(Ok(4), _))
     ));
+}
+
+fn send(fd: &SharedFd<Socket>, len: usize) -> Send<Vec<u8>, SharedFd<Socket>> {
+    Send::new(fd.clone(), vec![0; len], SendFlags::empty())
+}
+
+/// Send until the socket is full, and return the length sent.
+fn fill(driver: &mut Proactor, fd: &SharedFd<Socket>) -> usize {
+    const LEN: usize = 16 << 20;
+
+    match driver.push(send(fd, LEN)) {
+        PushEntry::Ready(BufResult(res, _)) => {
+            let sent = res.unwrap();
+            assert!(sent < LEN);
+            assert!(fd.full.get());
+            sent
+        }
+        PushEntry::Pending(_) => panic!("the first send should be tried"),
+    }
+}
+
+#[test]
+fn send_waits_first_if_full() {
+    let mut driver = Proactor::new().unwrap();
+    let (a, mut b) = pair();
+    let sent = fill(&mut driver, &a);
+    b.read_exact(&mut vec![0; sent]).unwrap();
+
+    // It is still regarded as full, and the event is not lost.
+    let key = submit(&mut driver, send(&a, 4));
+    assert_eq!(wait(&mut driver, key).unwrap(), 4);
+    assert!(!a.full.get());
+
+    // A complete send doesn't fill the socket.
+    assert!(matches!(
+        driver.push(send(&a, 4)),
+        PushEntry::Ready(BufResult(Ok(4), _))
+    ));
+    assert!(!a.full.get());
+
+    // An empty buffer doesn't need any space, and tells nothing.
+    a.full.set(true);
+    assert!(matches!(
+        driver.push(send(&a, 0)),
+        PushEntry::Ready(BufResult(Ok(0), _))
+    ));
+    assert!(a.full.get());
+}
+
+#[test]
+fn send_vectored_waits_first_if_full() {
+    fn op(fd: &SharedFd<Socket>, len: usize) -> SendVectored<[Vec<u8>; 2], SharedFd<Socket>> {
+        SendVectored::new(fd.clone(), [vec![0; len], vec![0; len]], SendFlags::empty())
+    }
+
+    let mut driver = Proactor::new().unwrap();
+    let (a, mut b) = pair();
+    let PushEntry::Ready(BufResult(res, _)) = driver.push(op(&a, 8 << 20)) else {
+        panic!("the first send should be tried");
+    };
+    assert!(a.full.get());
+    b.read_exact(&mut vec![0; res.unwrap()]).unwrap();
+
+    let key = submit(&mut driver, op(&a, 2));
+    assert_eq!(wait(&mut driver, key).unwrap(), 4);
+    assert!(!a.full.get());
+    assert!(matches!(
+        driver.push(op(&a, 2)),
+        PushEntry::Ready(BufResult(Ok(4), _))
+    ));
+}
+
+#[test]
+fn many_senders_on_full_socket() {
+    let mut driver = Proactor::new().unwrap();
+    let (a, mut b) = pair();
+    let sent = fill(&mut driver, &a);
+    let keys = [(); 4].map(|_| submit(&mut driver, send(&a, 4)));
+
+    let err = driver.poll(Some(Duration::from_millis(50))).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+
+    b.read_exact(&mut vec![0; sent]).unwrap();
+    for key in keys {
+        assert_eq!(wait(&mut driver, key).unwrap(), 4);
+    }
+}
+
+#[test]
+fn close_peer_of_full_socket() {
+    let mut driver = Proactor::new().unwrap();
+    let (a, b) = pair();
+    fill(&mut driver, &a);
+    let key = submit(&mut driver, send(&a, 4));
+    drop(b);
+    wait(&mut driver, key).unwrap_err();
+
+    a.full.set(true);
+    run(&mut driver, send(&a, 4)).unwrap_err();
 }

@@ -79,3 +79,33 @@ async fn read_with_ancillary_flags() -> std::io::Result<()> {
 
     Ok(())
 }
+
+/// The socket is filled many times, and no data should be lost or reordered.
+#[compio_macros::test]
+async fn large_transfer() -> std::io::Result<()> {
+    const LEN: usize = 4 << 20;
+
+    let (client, server) = std::os::unix::net::UnixStream::pair()?;
+    let mut client = UnixStream::from_std(client)?;
+    let mut server = UnixStream::from_std(server)?;
+
+    let data = (0..LEN).map(|i| (i / 7 % 251) as u8).collect::<Vec<_>>();
+    let expected = data.clone();
+    let send = async move {
+        let ((), data) = client.write_all(data).await.unwrap();
+        let half = data[LEN / 2..].to_vec();
+        client.write_vectored_all([data, half]).await.unwrap();
+    };
+    let recv = async move {
+        let ((), buf) = server
+            .read_exact(Vec::with_capacity(LEN * 5 / 2))
+            .await
+            .unwrap();
+        buf
+    };
+    let ((), buf) = futures_util::join!(send, recv);
+    assert!(buf[..LEN] == expected);
+    assert!(buf[LEN..LEN * 2] == expected);
+    assert!(buf[LEN * 2..] == expected[LEN / 2..]);
+    Ok(())
+}

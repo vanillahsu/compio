@@ -10,6 +10,7 @@ use super::SocketWithState;
 
 const RECV_OFFSET: usize = 0;
 const ACCEPT_OFFSET: usize = 2;
+const SEND_OFFSET: usize = 4;
 
 const UNSET: u8 = 0;
 const EMPTY: u8 = 1;
@@ -73,6 +74,19 @@ impl SocketState {
     pub(super) fn accept_poll_first(&self) -> bool {
         self.get_bit(ACCEPT_OFFSET) == Some(false)
     }
+
+    pub(super) fn set_send_full(&self, full: bool) {
+        // Don't write the shared state if it is not changed, which is usual.
+        if self.send_poll_first() != full {
+            self.set_bit(SEND_OFFSET, full);
+        }
+    }
+
+    /// Whether the send buffer is known to be full, so that a send should arm
+    /// poll before its first attempt.
+    pub(super) fn send_poll_first(&self) -> bool {
+        self.get_bit(SEND_OFFSET) == Some(true)
+    }
 }
 
 impl AsSocketState for SocketWithState {
@@ -90,5 +104,13 @@ impl AsSocketState for SocketWithState {
 
     fn set_accept(&self, extra: &Extra) {
         self.state.set_accept(extra);
+    }
+
+    fn send_poll_first(&self) -> bool {
+        self.state.send_poll_first()
+    }
+
+    fn set_send_full(&self, full: bool) {
+        self.state.set_send_full(full);
     }
 }

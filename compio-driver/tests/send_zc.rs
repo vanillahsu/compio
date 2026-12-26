@@ -3,12 +3,23 @@
 use std::{
     io::Read,
     net::{TcpListener, TcpStream},
-    os::fd::AsRawFd,
+    os::fd::{AsFd, AsRawFd, BorrowedFd},
 };
 
 use compio_buf::BufResult;
-use compio_driver::{Proactor, PushEntry, SharedFd, op::SendZc};
+use compio_driver::{AsSocketState, Proactor, PushEntry, SharedFd, op::SendZc};
 use rustix::net::SendFlags;
+
+/// A plain socket has no state, so it is wrapped to satisfy [`AsSocketState`].
+struct Socket(socket2::Socket);
+
+impl AsFd for Socket {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
+
+impl AsSocketState for Socket {}
 
 #[test]
 fn send_zc() {
@@ -29,7 +40,7 @@ fn send_zc() {
     if driver.driver_type().is_polling() {
         stream.set_nonblocking(true).unwrap();
     }
-    let stream = SharedFd::new(stream);
+    let stream = SharedFd::new(Socket(stream));
 
     driver.attach(stream.as_raw_fd()).unwrap();
 
