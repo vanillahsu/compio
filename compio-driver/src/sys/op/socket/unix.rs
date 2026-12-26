@@ -465,6 +465,11 @@ impl<T: IoVectoredBufMut, C: IoBufMut, S> RecvMsg<T, C, S> {
     pub(crate) fn update_control(&mut self, control: &RecvMsgControl) {
         self.header.addr_len = control.msg.msg_namelen as _;
         self.control_len = control.msg.msg_controllen as _;
-        self.return_flags = ReturnFlags::from_bits_retain(control.msg.msg_flags as _);
+        let flags = control.msg.msg_flags;
+        // OpenBSD reports the flags of the call as well, and it sets
+        // `MSG_DONTWAIT` for non-blocking sockets.
+        #[cfg(target_os = "openbsd")]
+        let flags = flags & !libc::MSG_DONTWAIT;
+        self.return_flags = ReturnFlags::from_bits_retain(flags as _);
     }
 }

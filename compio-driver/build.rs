@@ -4,7 +4,7 @@ fn main() {
     cfg_aliases! {
         // Feature
         aio: { any(freebsd, solarish) },
-        datasync: { all(unix, not(apple)) },
+        datasync: { all(unix, not(any(apple, target_os = "dragonfly"))) },
 
         // Platform
         apple : { any(
@@ -21,6 +21,7 @@ fn main() {
         // Platforms whose `struct stat` carries the birth time in `st_birthtime`.
         st_birthtime: { any(
             target_os = "freebsd",
+            target_os = "netbsd",
             target_os = "openbsd",
             target_vendor = "apple"
         ) },

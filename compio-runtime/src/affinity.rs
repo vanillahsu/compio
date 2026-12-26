@@ -78,10 +78,20 @@ fn available_cpus() -> Option<HashSet<usize>> {
         // the underlying type (which unifies with the parameter) rather
         // than naming it.
         let bits = libc::_cpuset_size(set) * 8;
-        let cpus = (0..bits)
+        let cpus: HashSet<usize> = (0..bits)
             .filter(|&i| libc::_cpuset_isset(i as libc::c_ulong, set) > 0)
             .collect();
         libc::_cpuset_destroy(set);
+
+        // The set is empty if the thread has never been bound, which means that
+        // it can run on any CPU.
+        if cpus.is_empty() {
+            let count = libc::sysconf(libc::_SC_NPROCESSORS_ONLN);
+            return usize::try_from(count)
+                .ok()
+                .filter(|&count| count > 0)
+                .map(|count| (0..count).collect());
+        }
         Some(cpus)
     }
 }
