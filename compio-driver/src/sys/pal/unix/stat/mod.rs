@@ -28,11 +28,7 @@ impl FileAttr {
 
 #[cfg(st_birthtime)]
 fn stat_created(stat: &Stat) -> Option<(i64, i64)> {
-    #[cfg(not(target_os = "netbsd"))]
-    let nsec = stat.st_birthtime_nsec;
-    #[cfg(target_os = "netbsd")]
-    let nsec = stat.st_birthtimensec;
-    Some((stat.st_birthtime as _, nsec as _))
+    Some((stat.st_birthtime as _, stat.st_birthtime_nsec as _))
 }
 
 #[cfg(not(st_birthtime))]
