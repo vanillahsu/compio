@@ -382,6 +382,14 @@ impl TcpStream {
     /// there is only a small amount of data. When not set, data is
     /// buffered until there is a sufficient amount to send out,
     /// thereby avoiding the frequent sending of small packets.
+    ///
+    /// The option is not set by default. Consider setting it if the peers wait
+    /// for the data of each other, such as in request-response protocols, even
+    /// if the messages are large. The Nagle algorithm holds the last small
+    /// segment of a message until the previous ones are acknowledged, while the
+    /// peer may delay the acknowledgment. The transfer then stalls until the
+    /// timer of the peer expires, which takes about 40 ms on FreeBSD by
+    /// default.
     pub fn set_nodelay(&self, nodelay: bool) -> io::Result<()> {
         self.inner.socket.set_tcp_nodelay(nodelay)
     }
@@ -945,6 +953,8 @@ impl TcpSocket {
     /// a small amount of data. When not set, data is buffered until there
     /// is a sufficient amount to send out, thereby avoiding the frequent
     /// sending of small packets.
+    ///
+    /// See [`TcpStream::set_nodelay`] for when to set this option.
     pub fn set_nodelay(&self, nodelay: bool) -> io::Result<()> {
         self.inner.socket.set_tcp_nodelay(nodelay)
     }
