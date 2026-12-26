@@ -1,13 +1,18 @@
+use std::time::Duration;
+
 use Interest::*;
-use rustix::net::sockopt::socket_error;
+use rustix::net::sockopt::{socket_error, socket_linger};
 
 use crate::{AsSocketState, PollOpCode as OpCode, op::*, sys::driver::*};
+
+// The calls below don't wait for the network. They are much cheaper than sending
+// them to the thread pool and being woken up, unless they may block.
 
 unsafe impl OpCode for CreateSocket {
     type Control = ();
 
     fn pre_submit(&mut self, _: &mut Self::Control) -> io::Result<Decision> {
-        Ok(Decision::Blocking)
+        self.call().map(Decision::Completed)
     }
 
     fn operate(&mut self, _: &mut Self::Control) -> Poll<io::Result<usize>> {
@@ -19,7 +24,11 @@ unsafe impl<S: AsFd> OpCode for Bind<S> {
     type Control = ();
 
     fn pre_submit(&mut self, _: &mut Self::Control) -> io::Result<Decision> {
-        Ok(Decision::Blocking)
+        // It creates a file for a Unix socket, which may block.
+        if self.addr.is_unix() {
+            return Ok(Decision::Blocking);
+        }
+        self.call().map(Decision::Completed)
     }
 
     fn operate(&mut self, _: &mut Self::Control) -> Poll<io::Result<usize>> {
@@ -31,7 +40,7 @@ unsafe impl<S: AsFd> OpCode for Listen<S> {
     type Control = ();
 
     fn pre_submit(&mut self, _: &mut Self::Control) -> io::Result<Decision> {
-        Ok(Decision::Blocking)
+        self.call().map(Decision::Completed)
     }
 
     fn operate(&mut self, _: &mut Self::Control) -> Poll<io::Result<usize>> {
@@ -43,7 +52,7 @@ unsafe impl<S: AsFd> OpCode for ShutdownSocket<S> {
     type Control = ();
 
     fn pre_submit(&mut self, _: &mut Self::Control) -> io::Result<Decision> {
-        Ok(Decision::Blocking)
+        self.call().map(Decision::Completed)
     }
 
     fn operate(&mut self, _: &mut Self::Control) -> Poll<io::Result<usize>> {
@@ -55,7 +64,12 @@ unsafe impl OpCode for CloseSocket {
     type Control = ();
 
     fn pre_submit(&mut self, _: &mut Self::Control) -> io::Result<Decision> {
-        Ok(Decision::Blocking)
+        // It may wait for the data to be sent if `SO_LINGER` is set, even if the
+        // socket is non-blocking on some platforms.
+        match socket_linger(&*self.fd) {
+            Ok(None | Some(Duration::ZERO)) => self.call().map(Decision::Completed),
+            _ => Ok(Decision::Blocking),
+        }
     }
 
     fn operate(&mut self, _: &mut Self::Control) -> Poll<io::Result<usize>> {
