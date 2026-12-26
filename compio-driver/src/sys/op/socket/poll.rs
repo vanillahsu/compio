@@ -215,6 +215,12 @@ unsafe impl<T: IoBuf, S: AsSocketState> OpCode for Send<T, S> {
         decide(fd, Writable, || self.send())
     }
 
+    #[cfg(kqueue)]
+    fn pre_submit_unpinned(&mut self) -> Option<io::Result<Decision>> {
+        // A send usually completes immediately.
+        Some(self.pre_submit(&mut ()))
+    }
+
     fn op_type(&mut self, _: &mut Self::Control) -> Option<OpType> {
         Some(OpType::fd(self.fd.as_fd().as_raw_fd()))
     }

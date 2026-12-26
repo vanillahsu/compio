@@ -72,6 +72,21 @@ pub unsafe trait OpCode {
     /// indicate whether submitting the operation to polling is required.
     fn pre_submit(&mut self, _: &mut Self::Control) -> io::Result<Decision>;
 
+    /// The same as [`OpCode::pre_submit`], but it is called before the
+    /// operation is moved to its final address, and there is no control. If it
+    /// completes here, there is no need to allocate for it.
+    ///
+    /// Returns [`None`] if it is not supported, and [`OpCode::pre_submit`] will
+    /// be called later. Otherwise [`OpCode::pre_submit`] won't be called, and
+    /// neither will [`OpCode::set_result`] if the operation has completed.
+    ///
+    /// The decision must not contain any pointer to the operation, so it can't
+    /// be `Decision::Aio`.
+    #[cfg(kqueue)]
+    fn pre_submit_unpinned(&mut self) -> Option<io::Result<Decision>> {
+        None
+    }
+
     /// Get the operation type when an event is occurred.
     fn op_type(&mut self, _: &mut Self::Control) -> Option<OpType> {
         None

@@ -34,7 +34,21 @@ impl Extra {
         self.track = args.into_iter().map(Into::into).collect();
     }
 
+    /// The same as [`Extra::set_args`] with only one of them.
+    #[cfg(kqueue)]
+    #[inline]
+    pub fn set_arg(&mut self, arg: WaitArg) {
+        self.track.clear();
+        self.track.push(arg.into());
+    }
+
+    #[inline]
     pub fn handle_event(&mut self, fd: RawFd) -> bool {
+        // Most of the ops wait for only one fd.
+        if let [t] = self.track.as_mut_slice() {
+            t.ready |= t.arg.fd == fd;
+            return t.ready;
+        }
         self.track.iter_mut().fold(true, |curr, t| {
             if t.arg.fd == fd {
                 t.ready = true;

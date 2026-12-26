@@ -750,3 +750,80 @@ fn recv_remaining_data_after_eof() {
         }
     }
 }
+
+/// An op which makes the decision before it is pinned.
+struct UnpinnedOp {
+    fd: SharedFd<Socket>,
+    decision: Option<io::Result<Decision>>,
+}
+
+unsafe impl PollOpCode for UnpinnedOp {
+    type Control = ();
+
+    fn pre_submit(&mut self, _: &mut Self::Control) -> io::Result<Decision> {
+        panic!("the decision has been made")
+    }
+
+    fn pre_submit_unpinned(&mut self) -> Option<io::Result<Decision>> {
+        Some(self.decision.take().unwrap())
+    }
+
+    fn op_type(&mut self, _: &mut Self::Control) -> Option<OpType> {
+        Some(OpType::fd(self.fd.as_raw_fd()))
+    }
+
+    fn operate(&mut self, _: &mut Self::Control) -> Poll<io::Result<usize>> {
+        Poll::Ready(Ok(2))
+    }
+}
+
+#[test]
+fn decide_before_pinned() {
+    let mut driver = Proactor::new().unwrap();
+    let (a, _b) = pair();
+    let mut push = |decision| {
+        driver.push(UnpinnedOp {
+            fd: a.clone(),
+            decision: Some(decision),
+        })
+    };
+
+    let PushEntry::Ready(BufResult(res, _)) = push(Ok(Decision::Completed(1))) else {
+        panic!("the op has completed")
+    };
+    assert_eq!(res.unwrap(), 1);
+    let err = io::Error::from_raw_os_error(libc::EPIPE);
+    let PushEntry::Ready(BufResult(res, _)) = push(Err(err)) else {
+        panic!("the op has failed")
+    };
+    assert_eq!(res.unwrap_err().raw_os_error(), Some(libc::EPIPE));
+    let PushEntry::Pending(key) = push(Ok(Decision::wait_writable(a.as_raw_fd()))) else {
+        panic!("the op should wait")
+    };
+    assert_eq!(wait(&mut driver, key).unwrap(), 2);
+}
+
+/// The buffer is moved with the op after the send is tried.
+#[test]
+fn send_inline_buffer_after_full() {
+    let mut driver = Proactor::new().unwrap();
+    let (a, mut b) = pair();
+    let sent = fill(&mut driver, &a);
+    // Try to send again even if it is full.
+    a.full.set(false);
+    let op = Send::new(a.clone(), [1u8, 2, 3, 4], SendFlags::empty());
+    let key = submit(&mut driver, op);
+    b.read_exact(&mut vec![0; sent]).unwrap();
+    assert_eq!(wait(&mut driver, key).unwrap(), 4);
+    let mut buf = [0; 4];
+    b.read_exact(&mut buf).unwrap();
+    assert_eq!(buf, [1, 2, 3, 4]);
+
+    // An error is reported immediately.
+    drop(b);
+    let op = Send::new(a, [0u8; 4], SendFlags::empty());
+    let PushEntry::Ready(BufResult(res, _)) = driver.push(op) else {
+        panic!("the send should fail")
+    };
+    assert_eq!(res.unwrap_err().raw_os_error(), Some(libc::EPIPE));
+}

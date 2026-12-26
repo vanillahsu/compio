@@ -265,8 +265,26 @@ impl Proactor {
             let err = io::Error::new(io::ErrorKind::InvalidInput, "foreign fixed buffer pool");
             return PushEntry::Ready(BufResult(Err(err), op));
         }
+        #[cfg(kqueue)]
+        let mut op = op;
+        #[cfg(kqueue)]
+        let decision = match op.pre_submit_unpinned() {
+            Some(Ok(Decision::Completed(res))) => {
+                return PushEntry::Ready(BufResult(Ok(res), op));
+            }
+            Some(Ok(decision)) => Some(decision),
+            Some(Err(err)) => return PushEntry::Ready(BufResult(Err(err), op)),
+            None => None,
+        };
         let key = Key::new(op, extra, driver_type);
-        match self.driver.push(key.clone().erase()) {
+        #[cfg(kqueue)]
+        let res = match decision {
+            Some(decision) => self.driver.submit(key.clone().erase(), decision),
+            None => self.driver.push(key.clone().erase()),
+        };
+        #[cfg(not(kqueue))]
+        let res = self.driver.push(key.clone().erase());
+        match res {
             Poll::Pending => PushEntry::Pending(key),
             Poll::Ready(res) => {
                 key.borrow().set_result(res);

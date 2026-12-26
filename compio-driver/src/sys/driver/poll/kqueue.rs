@@ -326,27 +326,36 @@ impl Driver {
     }
 
     pub fn push(&mut self, key: ErasedKey) -> Poll<io::Result<usize>> {
-        let mut op = key.borrow();
-        let decision = match op.carrier.pre_submit() {
-            Ok(d) => d,
-            Err(e) => return Poll::Ready(Err(e)),
-        };
+        let decision = key.borrow().carrier.pre_submit();
+        match decision {
+            Ok(decision) => self.submit(key, decision),
+            Err(e) => Poll::Ready(Err(e)),
+        }
+    }
+
+    /// Submit an op after its [`Decision`] is made.
+    pub fn submit(&mut self, key: ErasedKey, decision: Decision) -> Poll<io::Result<usize>> {
         match decision {
             Decision::Wait(args) => {
-                op.extra_mut().as_poll_mut().set_args(args.clone());
-                drop(op);
-                self.submit_all(key, args, false);
+                if let &[arg] = args.as_slice() {
+                    key.borrow().extra_mut().as_poll_mut().set_arg(arg);
+                    self.queue_submit(key, arg, false);
+                } else {
+                    key.borrow()
+                        .extra_mut()
+                        .as_poll_mut()
+                        .set_args(args.clone());
+                    self.submit_all(key, args, false);
+                }
                 Poll::Pending
             }
             Decision::Completed(res) => Poll::Ready(Ok(res)),
             Decision::Blocking => {
-                drop(op);
                 self.push_blocking(key);
                 Poll::Pending
             }
             #[cfg(aio)]
             Decision::Aio(AioArg { mut aiocbp, submit }) => {
-                drop(op);
                 let aiocb = unsafe { aiocbp.as_mut() };
                 let user_data = key.as_raw();
                 #[cfg(freebsd)]
