@@ -6,11 +6,18 @@
 
 #[cfg(polling)]
 mod imp {
-    use std::{io::Write, os::unix::net::UnixStream, time::Duration};
+    use std::{
+        io::Write,
+        os::{
+            fd::{AsFd, BorrowedFd},
+            unix::net::UnixStream,
+        },
+        time::Duration,
+    };
 
     use compio_buf::BufResult;
     use compio_driver::{
-        DriverType, Key, OpCode, Proactor, PushEntry, SharedFd,
+        AsSocketState, DriverType, Key, OpCode, Proactor, PushEntry, SharedFd,
         op::{Interest, PollOnce, Recv, RecvFlags},
     };
     use criterion::{BenchmarkId, Criterion, Throughput};
@@ -18,7 +25,18 @@ mod imp {
     /// Bytes received by each op.
     const LEN: usize = 16;
 
-    type Fd = SharedFd<UnixStream>;
+    /// The io_uring ops need the socket state, even if the driver is polling.
+    struct Socket(UnixStream);
+
+    impl AsFd for Socket {
+        fn as_fd(&self) -> BorrowedFd<'_> {
+            self.0.as_fd()
+        }
+    }
+
+    impl AsSocketState for Socket {}
+
+    type Fd = SharedFd<Socket>;
 
     fn driver() -> Proactor {
         Proactor::builder()
@@ -32,7 +50,7 @@ mod imp {
             .map(|_| {
                 let (a, b) = UnixStream::pair().unwrap();
                 a.set_nonblocking(true).unwrap();
-                (SharedFd::new(a), b)
+                (SharedFd::new(Socket(a)), b)
             })
             .collect()
     }
