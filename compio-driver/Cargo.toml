@@ -113,3 +113,7 @@ name = "buffer_pool"
 name = "submit"
 required-features = ["io-uring"]
 harness = false
+
+[[bench]]
+name = "readiness"
+harness = false
