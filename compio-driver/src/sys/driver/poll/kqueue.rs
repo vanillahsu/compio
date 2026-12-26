@@ -36,9 +36,9 @@ fn make_kevent(
 #[derive(Debug, Default)]
 struct FdSlot {
     read_head: Option<ErasedKey>,
-    read_tail: VecDeque<ErasedKey>,
+    read_tail: Option<Box<VecDeque<ErasedKey>>>,
     write_head: Option<ErasedKey>,
-    write_tail: VecDeque<ErasedKey>,
+    write_tail: Option<Box<VecDeque<ErasedKey>>>,
     read_armed: bool,
     write_armed: bool,
 }
@@ -60,9 +60,14 @@ impl FdSlot {
             (slot @ None, _) => *slot = Some(key),
             (Some(h), true) => {
                 let prev = std::mem::replace(h, key);
-                self.read_tail.push_front(prev);
+                self.read_tail
+                    .get_or_insert_with(Default::default)
+                    .push_front(prev);
             }
-            (Some(_), false) => self.read_tail.push_back(key),
+            (Some(_), false) => self
+                .read_tail
+                .get_or_insert_with(Default::default)
+                .push_back(key),
         }
     }
 
@@ -72,17 +77,24 @@ impl FdSlot {
             (slot @ None, _) => *slot = Some(key),
             (Some(h), true) => {
                 let prev = std::mem::replace(h, key);
-                self.write_tail.push_front(prev);
+                self.write_tail
+                    .get_or_insert_with(Default::default)
+                    .push_front(prev);
             }
-            (Some(_), false) => self.write_tail.push_back(key),
+            (Some(_), false) => self
+                .write_tail
+                .get_or_insert_with(Default::default)
+                .push_back(key),
         }
     }
 
     #[inline]
     fn pop_read(&mut self) -> Option<ErasedKey> {
         let out = self.read_head.take();
-        if self.read_head.is_none() {
-            self.read_head = self.read_tail.pop_front();
+        if self.read_head.is_none()
+            && let Some(tail) = self.read_tail.as_mut()
+        {
+            self.read_head = tail.pop_front();
         }
         out
     }
@@ -90,8 +102,10 @@ impl FdSlot {
     #[inline]
     fn pop_write(&mut self) -> Option<ErasedKey> {
         let out = self.write_head.take();
-        if self.write_head.is_none() {
-            self.write_head = self.write_tail.pop_front();
+        if self.write_head.is_none()
+            && let Some(tail) = self.write_tail.as_mut()
+        {
+            self.write_head = tail.pop_front();
         }
         out
     }
@@ -99,20 +113,20 @@ impl FdSlot {
     fn remove_key(&mut self, key: &ErasedKey) -> bool {
         let mut removed = false;
         if self.read_head.as_ref() == Some(key) {
-            self.read_head = self.read_tail.pop_front();
+            self.read_head = self.read_tail.as_mut().and_then(|t| t.pop_front());
             removed = true;
-        } else {
-            let n = self.read_tail.len();
-            self.read_tail.retain(|k| k != key);
-            removed |= self.read_tail.len() != n;
+        } else if let Some(tail) = self.read_tail.as_mut() {
+            let n = tail.len();
+            tail.retain(|k| k != key);
+            removed |= tail.len() != n;
         }
         if self.write_head.as_ref() == Some(key) {
-            self.write_head = self.write_tail.pop_front();
+            self.write_head = self.write_tail.as_mut().and_then(|t| t.pop_front());
             removed = true;
-        } else {
-            let n = self.write_tail.len();
-            self.write_tail.retain(|k| k != key);
-            removed |= self.write_tail.len() != n;
+        } else if let Some(tail) = self.write_tail.as_mut() {
+            let n = tail.len();
+            tail.retain(|k| k != key);
+            removed |= tail.len() != n;
         }
         removed
     }
@@ -312,24 +326,41 @@ impl Driver {
     }
 
     pub fn push(&mut self, key: ErasedKey) -> Poll<io::Result<usize>> {
-        match { key.borrow().carrier.pre_submit()? } {
+        let mut op = key.borrow();
+        let decision = match op.carrier.pre_submit() {
+            Ok(d) => d,
+            Err(e) => return Poll::Ready(Err(e)),
+        };
+        match decision {
             Decision::Wait(args) => {
-                key.borrow()
-                    .extra_mut()
-                    .as_poll_mut()
-                    .set_args(args.clone());
-                for arg in args.iter().copied() {
-                    self.queue_submit(key.clone(), arg, false);
+                if args.len() == 1 {
+                    let arg = args[0];
+                    op.extra_mut().as_poll_mut().set_args(args);
+                    drop(op);
+                    self.queue_submit(key, arg, false);
+                } else {
+                    let args_len = args.len();
+                    op.extra_mut().as_poll_mut().set_args(args.clone());
+                    drop(op);
+                    for (i, arg) in args.into_iter().enumerate() {
+                        if i + 1 == args_len {
+                            self.queue_submit(key, arg, false);
+                            break;
+                        }
+                        self.queue_submit(key.clone(), arg, false);
+                    }
                 }
                 Poll::Pending
             }
             Decision::Completed(res) => Poll::Ready(Ok(res)),
             Decision::Blocking => {
+                drop(op);
                 self.push_blocking(key);
                 Poll::Pending
             }
             #[cfg(aio)]
             Decision::Aio(AioArg { mut aiocbp, submit }) => {
+                drop(op);
                 let aiocb = unsafe { aiocbp.as_mut() };
                 let user_data = key.as_raw();
                 #[cfg(freebsd)]
@@ -397,15 +428,26 @@ impl Driver {
                     Poll::Pending => {
                         let extra = op.extra_mut().as_poll_mut();
                         extra.reset();
-                        let track_args: Vec<WaitArg> = extra.track.iter().map(|t| t.arg).collect();
-                        drop(op);
-                        for arg in track_args {
-                            self.queue_submit(key.clone(), arg, true);
+                        if extra.track.len() == 1 {
+                            let arg = extra.track[0].arg;
+                            drop(op);
+                            self.queue_submit(key, arg, true);
+                        } else {
+                            let track_args: Multi<WaitArg> =
+                                extra.track.iter().map(|t| t.arg).collect();
+                            let len = track_args.len();
+                            drop(op);
+                            for (i, arg) in track_args.into_iter().enumerate() {
+                                if i + 1 == len {
+                                    self.queue_submit(key, arg, true);
+                                    break;
+                                }
+                                self.queue_submit(key.clone(), arg, true);
+                            }
                         }
                     }
                     Poll::Ready(res) => {
-                        drop(op);
-                        Entry::new(key, res).notify();
+                        op.set_result(res);
                     }
                 }
             }
