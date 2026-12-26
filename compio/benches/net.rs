@@ -22,6 +22,10 @@ criterion_main!(net);
 const BUFFER_SIZE: usize = 524288;
 const BUFFER_COUNT: usize = 8;
 
+// `TCP_NODELAY` is set for all TCP streams. Otherwise the Nagle algorithm and
+// delayed ACKs stall some of the transfers for about 40 ms on FreeBSD, and the
+// results depend on the number of stalls instead of the runtime.
+
 async fn echo_tokio_impl<T, R>(
     mut tx: T,
     mut rx: R,
@@ -136,6 +140,8 @@ fn echo_tokio_tcp(b: &mut Bencher, content: &[u8]) {
         for _i in 0..iter {
             let (tx, (rx, _)) =
                 tokio::try_join!(TcpStream::connect(addr), listener.accept()).unwrap();
+            tx.set_nodelay(true).unwrap();
+            rx.set_nodelay(true).unwrap();
             echo_tokio_impl(tx, rx, content, &mut client_buffer, &mut server_buffer).await;
         }
         start.elapsed()
@@ -155,6 +161,8 @@ async fn echo_compio_tcp_impl(iter: u64, mut content: Vec<u8>) -> Duration {
     for _i in 0..iter {
         let (tx, (rx, _)) =
             futures_util::try_join!(TcpStream::connect(addr), listener.accept()).unwrap();
+        tx.set_nodelay(true).unwrap();
+        rx.set_nodelay(true).unwrap();
         (content, client_buffer, server_buffer) =
             echo_compio_impl(tx, rx, content, client_buffer, server_buffer).await;
     }
@@ -199,6 +207,8 @@ fn echo_monoio_tcp(b: &mut Bencher, content: Vec<u8>) {
             for _i in 0..iter {
                 let (tx, (rx, _)) =
                     futures_util::try_join!(TcpStream::connect(addr), listener.accept()).unwrap();
+                tx.set_nodelay(true).unwrap();
+                rx.set_nodelay(true).unwrap();
                 (content, client_buffer, server_buffer) =
                     echo_monoio_impl(tx, rx, content, client_buffer, server_buffer).await;
             }
