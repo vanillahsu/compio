@@ -32,3 +32,36 @@ test_accept! {
     (str_port_tuple, ("127.0.0.1", 0)),
     (ip_port_tuple, ("127.0.0.1".parse::<std::net::IpAddr>().unwrap(), 0)),
 }
+
+/// The connections should be distributed among the listeners.
+#[cfg(target_os = "freebsd")]
+#[compio_macros::test]
+async fn reuseport_lb() {
+    use std::time::Duration;
+
+    use compio_net::TcpSocket;
+    use compio_runtime::time::timeout;
+
+    let mut addr = "127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap();
+    let mut listeners = Vec::new();
+    for _ in 0..2 {
+        let socket = TcpSocket::new_v4().await.unwrap();
+        assert!(!socket.reuseport_lb().unwrap());
+        socket.set_reuseport_lb(true).unwrap();
+        assert!(socket.reuseport_lb().unwrap());
+        socket.bind(addr).await.unwrap();
+        addr = socket.local_addr().unwrap();
+        listeners.push(socket.listen(128).await.unwrap());
+    }
+
+    let mut clients = Vec::new();
+    for _ in 0..64 {
+        clients.push(TcpStream::connect(addr).await.unwrap());
+    }
+    for listener in &listeners {
+        timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .expect("no connection for the listener")
+            .unwrap();
+    }
+}

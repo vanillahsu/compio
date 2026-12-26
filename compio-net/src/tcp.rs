@@ -882,6 +882,17 @@ impl TcpSocket {
 
     /// Allows the socket to bind to an in-use port. Only available for
     /// supported unix systems.
+    ///
+    /// Linux distributes the incoming connections among the listeners of the
+    /// same port, but FreeBSD doesn't: one of them may accept all connections.
+    #[cfg_attr(
+        target_os = "freebsd",
+        doc = "Use [`set_reuseport_lb`](Self::set_reuseport_lb) for that."
+    )]
+    #[cfg_attr(
+        not(target_os = "freebsd"),
+        doc = "Use `set_reuseport_lb` for that on FreeBSD."
+    )]
     #[cfg(all(
         unix,
         not(target_os = "solaris"),
@@ -902,6 +913,23 @@ impl TcpSocket {
     ))]
     pub fn reuseport(&self) -> io::Result<bool> {
         self.inner.socket.reuse_port()
+    }
+
+    /// Allows the socket to bind to an in-use port, and distributes the
+    /// incoming connections among the listeners of the port.
+    ///
+    /// It is useful to accept connections in multiple threads. All sockets of
+    /// the port should set this option before binding, and there can be 256 of
+    /// them at most.
+    #[cfg(target_os = "freebsd")]
+    pub fn set_reuseport_lb(&self, reuseport: bool) -> io::Result<()> {
+        self.inner.socket.set_reuse_port_lb(reuseport)
+    }
+
+    /// Retrieves the value set for `SO_REUSEPORT_LB` on this socket.
+    #[cfg(target_os = "freebsd")]
+    pub fn reuseport_lb(&self) -> io::Result<bool> {
+        self.inner.socket.reuse_port_lb()
     }
 
     /// Sets the size of the TCP send buffer on this socket.
