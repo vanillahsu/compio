@@ -24,6 +24,14 @@ cfg_select! {
         #[path = "linux.rs"]
         mod sys;
     }
+    any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "dragonfly"
+    ) => {
+        #[path = "kqueue.rs"]
+        mod sys;
+    }
     _ => {
         #[path = "unix.rs"]
         mod sys;

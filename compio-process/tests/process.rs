@@ -65,3 +65,91 @@ async fn arg0() {
     let output = cmd.output().await.unwrap();
     assert_eq!(output.stdout, b"test_string\n");
 }
+
+#[cfg(unix)]
+#[compio_macros::test]
+async fn exited_before_wait() {
+    let child = Command::new("sh").arg("-c").arg("exit 3").spawn().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let status = child.wait().await.unwrap();
+    assert_eq!(status.code(), Some(3));
+}
+
+#[cfg(unix)]
+#[compio_macros::test]
+async fn killed() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+    child.kill().unwrap();
+    let status = child.wait().await.unwrap();
+    assert_eq!(status.signal(), Some(9));
+}
+
+#[cfg(any(
+    target_vendor = "apple",
+    target_os = "freebsd",
+    target_os = "dragonfly"
+))]
+mod kqueue {
+    use std::time::{Duration, Instant};
+
+    use compio_process::Command;
+    use compio_runtime::{
+        Runtime, spawn, spawn_blocking,
+        time::{sleep, timeout},
+    };
+    use rustix::process::{Pid, test_kill_process};
+
+    /// Waiting for children should not occupy the thread pool.
+    #[test]
+    fn wait_without_thread() {
+        let mut proactor = compio_driver::ProactorBuilder::new();
+        proactor.thread_pool_limit(1);
+        let runtime = Runtime::builder().with_proactor(proactor).build().unwrap();
+        runtime.block_on(async {
+            let mut children = Vec::new();
+            for _ in 0..4 {
+                let child = Command::new("sleep").arg("2").spawn().unwrap();
+                children.push(spawn(child.wait()));
+            }
+            // Let the tasks start waiting.
+            sleep(Duration::from_millis(100)).await;
+
+            let start = Instant::now();
+            spawn_blocking(|| ()).await.unwrap();
+            assert!(start.elapsed() < Duration::from_secs(1));
+
+            for child in children {
+                assert!(child.await.unwrap().unwrap().success());
+            }
+        });
+    }
+
+    /// The children should be reaped even if nobody waits for them any more.
+    #[test]
+    fn reap_abandoned() {
+        let runtime = Runtime::new().unwrap();
+        let pids = runtime.block_on(async {
+            let mut pids = Vec::new();
+            for _ in 0..8 {
+                let child = Command::new("sleep").arg("0.5").spawn().unwrap();
+                pids.push(Pid::from_raw(child.id() as _).unwrap());
+                timeout(Duration::from_millis(10), child.wait())
+                    .await
+                    .unwrap_err();
+            }
+            pids
+        });
+        // It doesn't rely on the runtime.
+        drop(runtime);
+
+        // A zombie process still exists.
+        assert!(pids.iter().any(|pid| test_kill_process(*pid).is_ok()));
+        let start = Instant::now();
+        while pids.iter().any(|pid| test_kill_process(*pid).is_ok()) {
+            assert!(start.elapsed() < Duration::from_secs(10), "not reaped");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}

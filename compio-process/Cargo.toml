@@ -29,8 +29,12 @@ futures-util = { workspace = true }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true }
 
+[target.'cfg(any(target_vendor = "apple", target_os = "freebsd", target_os = "dragonfly"))'.dependencies]
+rustix = { workspace = true, features = ["event", "process"] }
+
 [dev-dependencies]
 compio-macros = { workspace = true }
+compio-runtime = { workspace = true, features = ["time"] }
 
 [features]
 linux_pidfd = []
