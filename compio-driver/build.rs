@@ -26,6 +26,10 @@ fn main() {
         ) },
 
         // Driver
+        // Platforms with the direct kqueue backend. NetBSD and OpenBSD are not
+        // included: the former has a different layout of `kevent`, and the
+        // latter doesn't always support `EVFILT_USER`.
+        kqueue: { any(apple, freebsd, target_os = "dragonfly") },
         polling: { all(unix, any(not(target_os = "linux"), feature = "polling")) },
         io_uring: { all(target_os = "linux", feature = "io-uring") },
         fusion: { all(target_os = "linux", feature = "io-uring", feature = "polling") },

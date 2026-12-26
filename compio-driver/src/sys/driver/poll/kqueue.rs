@@ -15,6 +15,16 @@ use crate::{
 
 const NOTIFY_IDENT: libc::uintptr_t = 0;
 
+/// `udata` of `EV_ADD` changes. The kernel reports it back with the errors, so
+/// that a failed registration can be told from a failed deletion.
+const TAG_ADD: usize = 1;
+/// `udata` of `EV_DELETE` changes.
+const TAG_DELETE: usize = 2;
+
+/// The longest timeout passed to the kernel. macOS rejects timeouts of `2^31`
+/// seconds and above, so anything longer than this waits without a timeout.
+const MAX_TIMEOUT: Duration = Duration::from_secs(100_000_000);
+
 #[inline]
 fn make_kevent(
     ident: libc::uintptr_t,
@@ -33,115 +43,97 @@ fn make_kevent(
     ev
 }
 
-#[derive(Debug, Default)]
-struct FdSlot {
-    read_head: Option<ErasedKey>,
-    read_tail: Option<Box<VecDeque<ErasedKey>>>,
-    write_head: Option<ErasedKey>,
-    write_tail: Option<Box<VecDeque<ErasedKey>>>,
-    read_armed: bool,
-    write_armed: bool,
+#[inline]
+fn filter_of(interest: Interest) -> i16 {
+    match interest {
+        Interest::Readable => libc::EVFILT_READ,
+        Interest::Writable => libc::EVFILT_WRITE,
+    }
 }
 
-impl FdSlot {
+/// Ops waiting for the same fd and interest, with an inline slot for the first
+/// one. The tail is boxed to keep [`FdSlot`] small, as it is rarely used.
+#[derive(Debug, Default)]
+struct WaitQueue {
+    head: Option<ErasedKey>,
+    #[allow(clippy::box_collection)]
+    tail: Option<Box<VecDeque<ErasedKey>>>,
+}
+
+impl WaitQueue {
     #[inline]
-    fn has_read(&self) -> bool {
-        self.read_head.is_some()
+    fn is_empty(&self) -> bool {
+        self.head.is_none()
     }
 
     #[inline]
-    fn has_write(&self) -> bool {
-        self.write_head.is_some()
-    }
-
-    #[inline]
-    fn push_read(&mut self, key: ErasedKey, front: bool) {
-        match (&mut self.read_head, front) {
+    fn push(&mut self, key: ErasedKey, front: bool) {
+        match (&mut self.head, front) {
             (slot @ None, _) => *slot = Some(key),
-            (Some(h), true) => {
-                let prev = std::mem::replace(h, key);
-                self.read_tail
+            (Some(head), true) => {
+                let prev = std::mem::replace(head, key);
+                self.tail
                     .get_or_insert_with(Default::default)
                     .push_front(prev);
             }
             (Some(_), false) => self
-                .read_tail
+                .tail
                 .get_or_insert_with(Default::default)
                 .push_back(key),
         }
     }
 
     #[inline]
-    fn push_write(&mut self, key: ErasedKey, front: bool) {
-        match (&mut self.write_head, front) {
-            (slot @ None, _) => *slot = Some(key),
-            (Some(h), true) => {
-                let prev = std::mem::replace(h, key);
-                self.write_tail
-                    .get_or_insert_with(Default::default)
-                    .push_front(prev);
-            }
-            (Some(_), false) => self
-                .write_tail
-                .get_or_insert_with(Default::default)
-                .push_back(key),
-        }
+    fn pop(&mut self) -> Option<ErasedKey> {
+        let next = self.tail.as_mut().and_then(|tail| tail.pop_front());
+        std::mem::replace(&mut self.head, next)
     }
 
-    #[inline]
-    fn pop_read(&mut self) -> Option<ErasedKey> {
-        let out = self.read_head.take();
-        if self.read_head.is_none()
-            && let Some(tail) = self.read_tail.as_mut()
-        {
-            self.read_head = tail.pop_front();
-        }
-        out
-    }
-
-    #[inline]
-    fn pop_write(&mut self) -> Option<ErasedKey> {
-        let out = self.write_head.take();
-        if self.write_head.is_none()
-            && let Some(tail) = self.write_tail.as_mut()
-        {
-            self.write_head = tail.pop_front();
-        }
-        out
-    }
-
-    fn remove_key(&mut self, key: &ErasedKey) -> bool {
+    /// Remove all the occurrences of the key. Returns whether there was any.
+    fn remove(&mut self, key: &ErasedKey) -> bool {
         let mut removed = false;
-        if self.read_head.as_ref() == Some(key) {
-            self.read_head = self.read_tail.as_mut().and_then(|t| t.pop_front());
-            removed = true;
-        } else if let Some(tail) = self.read_tail.as_mut() {
-            let n = tail.len();
+        if let Some(tail) = self.tail.as_mut() {
+            let len = tail.len();
             tail.retain(|k| k != key);
-            removed |= tail.len() != n;
+            removed = tail.len() != len;
         }
-        if self.write_head.as_ref() == Some(key) {
-            self.write_head = self.write_tail.as_mut().and_then(|t| t.pop_front());
+        if self.head.as_ref() == Some(key) {
+            self.pop();
             removed = true;
-        } else if let Some(tail) = self.write_tail.as_mut() {
-            let n = tail.len();
-            tail.retain(|k| k != key);
-            removed |= tail.len() != n;
         }
         removed
     }
 }
 
-/// Lock-free, changelist-batched direct `kqueue` driver for macOS and BSD.
+#[derive(Debug, Default)]
+struct FdSlot {
+    read: WaitQueue,
+    write: WaitQueue,
+}
+
+impl FdSlot {
+    #[inline]
+    fn queue(&mut self, interest: Interest) -> &mut WaitQueue {
+        match interest {
+            Interest::Readable => &mut self.read,
+            Interest::Writable => &mut self.write,
+        }
+    }
+}
+
+/// Lock-free, changelist-batched direct `kqueue` driver for Apple platforms,
+/// FreeBSD and DragonFly BSD.
 ///
 /// Compared to the generic `polling` backend:
 /// - Eliminates `RwLock<HashSet<SourceId>>` on every add/modify/delete.
 /// - Eliminates per-call heap allocation in `submit_changes()`.
-/// - Uses persistent edge-triggered `EV_ADD | EV_CLEAR` to avoid re-arming
-///   and redundant `EV_DELETE` syscalls on every I/O operation.
+/// - Registers interests with `EV_ADD | EV_ONESHOT`. The kernel checks the
+///   readiness on every registration, and drops it once the event is delivered.
+///   Hence there is no registration state to keep in sync with the kernel, and
+///   an fd without waiters never wakes up the driver.
 /// - Updates read and write filters independently.
-/// - Batches pending `kevent` registrations into the `wait` syscall so a
-///   single `kevent()` handles both submission and completion harvesting.
+/// - Batches pending `kevent` registrations into the `wait` syscall so a single
+///   `kevent()` handles both submission and completion harvesting.
 /// - Uses an O(1) fd-indexed `Vec<FdSlot>` with an inline single-waiter fast
 ///   path instead of SipHash `HashMap<RawFd, VecDeque>`.
 pub(crate) struct Driver {
@@ -217,89 +209,67 @@ impl Driver {
         PollExtra::new()
     }
 
+    /// Queue a registration. It is submitted by the next [`Driver::poll`] or
+    /// [`Driver::flush`].
     #[inline]
-    fn arm_read(changes: &mut Vec<libc::kevent>, fd: RawFd, slot: &mut FdSlot) {
-        if !slot.read_armed && slot.has_read() {
-            changes.push(make_kevent(
-                fd as libc::uintptr_t,
-                libc::EVFILT_READ,
-                libc::EV_ADD | libc::EV_CLEAR,
-                0,
-                std::ptr::null_mut(),
-            ));
-            slot.read_armed = true;
-        }
-    }
-
-    #[inline]
-    fn arm_write(changes: &mut Vec<libc::kevent>, fd: RawFd, slot: &mut FdSlot) {
-        if !slot.write_armed && slot.has_write() {
-            changes.push(make_kevent(
-                fd as libc::uintptr_t,
-                libc::EVFILT_WRITE,
-                libc::EV_ADD | libc::EV_CLEAR,
-                0,
-                std::ptr::null_mut(),
-            ));
-            slot.write_armed = true;
-        }
+    fn arm(&mut self, fd: RawFd, interest: Interest) {
+        self.changes.push(make_kevent(
+            fd as libc::uintptr_t,
+            filter_of(interest),
+            libc::EV_ADD | libc::EV_ONESHOT,
+            0,
+            TAG_ADD as _,
+        ));
     }
 
     #[inline]
     fn queue_submit(&mut self, key: ErasedKey, arg: WaitArg, front: bool) {
-        let fd = arg.fd;
-        let idx = fd as usize;
+        let idx = arg.fd as usize;
         if idx >= self.slots.len() {
             self.slots.resize_with(idx + 1, FdSlot::default);
         }
-        let slot = &mut self.slots[idx];
-        match arg.interest {
-            Interest::Readable => {
-                slot.push_read(key, front);
-                Self::arm_read(&mut self.changes, fd, slot);
-            }
-            Interest::Writable => {
-                slot.push_write(key, front);
-                Self::arm_write(&mut self.changes, fd, slot);
-            }
+        self.slots[idx].queue(arg.interest).push(key, front);
+        // Always register again, even if there are other waiters: the fd may
+        // have been closed and reused since they were queued.
+        self.arm(arg.fd, arg.interest);
+    }
+
+    /// Submit an op to all fds it waits for.
+    fn submit_all(&mut self, key: ErasedKey, args: Multi<WaitArg>, front: bool) {
+        let mut args = args.into_iter();
+        let Some(last) = args.next_back() else {
+            return;
+        };
+        for arg in args {
+            self.queue_submit(key.clone(), arg, front);
         }
+        self.queue_submit(key, last, front);
     }
 
     fn remove_one(&mut self, key: &ErasedKey, fd: RawFd) -> bool {
-        let Some(slot) = self.slots.get_mut(fd as usize) else {
-            return false;
-        };
-        let removed = slot.remove_key(key);
-
-        if !slot.has_read() && slot.read_armed {
-            self.changes.push(make_kevent(
-                fd as libc::uintptr_t,
-                libc::EVFILT_READ,
-                libc::EV_DELETE,
-                0,
-                std::ptr::null_mut(),
-            ));
-            slot.read_armed = false;
-        }
-        if !slot.has_write() && slot.write_armed {
-            self.changes.push(make_kevent(
-                fd as libc::uintptr_t,
-                libc::EVFILT_WRITE,
-                libc::EV_DELETE,
-                0,
-                std::ptr::null_mut(),
-            ));
-            slot.write_armed = false;
+        let mut removed = false;
+        for interest in [Interest::Readable, Interest::Writable] {
+            let Some(slot) = self.slots.get_mut(fd as usize) else {
+                break;
+            };
+            let queue = slot.queue(interest);
+            if queue.remove(key) {
+                removed = true;
+                if queue.is_empty() {
+                    self.changes.push(make_kevent(
+                        fd as libc::uintptr_t,
+                        filter_of(interest),
+                        libc::EV_DELETE,
+                        0,
+                        TAG_DELETE as _,
+                    ));
+                }
+            }
         }
         removed
     }
 
-    pub fn attach(&mut self, fd: RawFd) -> io::Result<()> {
-        // Reset armed flags in case the OS reused this fd number after close().
-        if let Some(slot) = self.slots.get_mut(fd as usize) {
-            slot.read_armed = false;
-            slot.write_armed = false;
-        }
+    pub fn attach(&mut self, _fd: RawFd) -> io::Result<()> {
         Ok(())
     }
 
@@ -333,23 +303,9 @@ impl Driver {
         };
         match decision {
             Decision::Wait(args) => {
-                if args.len() == 1 {
-                    let arg = args[0];
-                    op.extra_mut().as_poll_mut().set_args(args);
-                    drop(op);
-                    self.queue_submit(key, arg, false);
-                } else {
-                    let args_len = args.len();
-                    op.extra_mut().as_poll_mut().set_args(args.clone());
-                    drop(op);
-                    for (i, arg) in args.into_iter().enumerate() {
-                        if i + 1 == args_len {
-                            self.queue_submit(key, arg, false);
-                            break;
-                        }
-                        self.queue_submit(key.clone(), arg, false);
-                    }
-                }
+                op.extra_mut().as_poll_mut().set_args(args.clone());
+                drop(op);
+                self.submit_all(key, args, false);
                 Poll::Pending
             }
             Decision::Completed(res) => Poll::Ready(Ok(res)),
@@ -396,8 +352,118 @@ impl Driver {
         });
     }
 
+    /// Submit the pending changes without waiting. The caller may wait for the
+    /// fd of the driver after that, so the kernel has to know all of them.
     pub fn flush(&mut self) -> bool {
-        self.notify.reset()
+        let mut need_poll = !self.submit_changes();
+        // Pending completions don't make the fd of the driver readable.
+        need_poll |= !self.cancelled.is_empty() || self.pool.has_completed();
+        // Reset the flag at last, as failed ops may have woken the driver.
+        self.notify.reset() || need_poll
+    }
+
+    /// Returns false if some of the changes are not registered, and the driver
+    /// should be polled.
+    fn submit_changes(&mut self) -> bool {
+        if self.changes.is_empty() {
+            return true;
+        }
+        // With `EV_RECEIPT`, the kernel reports the result of each change
+        // instead of the pending events, which are left for `poll`.
+        for ev in &mut self.changes {
+            ev.flags |= libc::EV_RECEIPT;
+        }
+        if self.kevent(Some(Duration::ZERO)).is_err() {
+            // The changes are kept, and `poll` will retry.
+            return false;
+        }
+        let mut success = true;
+        for i in 0..self.events.len() {
+            let ev = self.events[i];
+            if ev.data != 0 {
+                success &= self.handle_change_error(&ev);
+            }
+        }
+        success
+    }
+
+    /// Submit the pending changes and wait for events.
+    fn kevent(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        self.events.clear();
+        // A failed change takes a place in the event list. If there's no place
+        // left, the kernel fails the call and drops the changes behind it.
+        self.events.reserve(self.changes.len());
+
+        let ts = timeout
+            .filter(|timeout| *timeout <= MAX_TIMEOUT)
+            .map(|timeout| libc::timespec {
+                tv_sec: timeout.as_secs() as _,
+                tv_nsec: timeout.subsec_nanos() as _,
+            });
+        // SAFETY: the pointers are valid for the lengths passed.
+        let res = unsafe {
+            libc::kevent(
+                self.notify.kq.as_raw_fd(),
+                self.changes.as_ptr(),
+                self.changes.len() as _,
+                self.events.as_mut_ptr(),
+                self.events.capacity() as _,
+                ts.as_ref().map_or(std::ptr::null(), |ts| ts as *const _),
+            )
+        };
+        if res == -1 {
+            let err = io::Error::last_os_error();
+            // Only waiting is interruptible, and the changes are applied before
+            // that. Otherwise keep them, as it is fine to apply them twice.
+            if err.kind() == io::ErrorKind::Interrupted {
+                self.changes.clear();
+            }
+            return Err(err);
+        }
+        self.changes.clear();
+        // SAFETY: the kernel has initialized `res` events.
+        unsafe { self.events.set_len(res as usize) };
+        Ok(())
+    }
+
+    /// Handle a change rejected by the kernel. Returns true if it is ignored.
+    fn handle_change_error(&mut self, ev: &libc::kevent) -> bool {
+        // The fd may be closed, or the event may be delivered already.
+        if ev.udata as usize != TAG_ADD {
+            return true;
+        }
+        let fd = ev.ident as RawFd;
+        let interest = match ev.filter {
+            libc::EVFILT_READ => Interest::Readable,
+            libc::EVFILT_WRITE => Interest::Writable,
+            _ => return true,
+        };
+        let code = ev.data as i32;
+        if code == libc::EPIPE {
+            // The peer of the pipe is closed. The op will find it out.
+            self.dispatch_fd_event(fd, interest);
+            return false;
+        }
+        // None of the waiters could be woken by the kernel.
+        while let Some(key) = self
+            .slots
+            .get_mut(fd as usize)
+            .and_then(|slot| slot.queue(interest).pop())
+        {
+            let fds: Multi<RawFd> = key
+                .borrow()
+                .extra()
+                .as_poll()
+                .track
+                .iter()
+                .map(|t| t.arg.fd)
+                .collect();
+            for fd in fds {
+                self.remove_one(&key, fd);
+            }
+            Entry::new(key, Err(io::Error::from_raw_os_error(code))).notify();
+        }
+        false
     }
 
     fn poll_completed(&mut self) -> bool {
@@ -409,50 +475,72 @@ impl Driver {
         ready
     }
 
-    fn dispatch_fd_event(&mut self, fd: RawFd, filter: i16) -> io::Result<()> {
-        let popped = {
-            let Some(slot) = self.slots.get_mut(fd as usize) else {
-                return Ok(());
-            };
-            match filter {
-                libc::EVFILT_READ => slot.pop_read(),
-                libc::EVFILT_WRITE => slot.pop_write(),
-                _ => None,
-            }
+    fn dispatch_fd_event(&mut self, fd: RawFd, interest: Interest) {
+        let Some(slot) = self.slots.get_mut(fd as usize) else {
+            return;
         };
+        let queue = slot.queue(interest);
+        let Some(key) = queue.pop() else {
+            return;
+        };
+        // The registration is gone with the event. The fd may still be ready
+        // for other waiters.
+        if !queue.is_empty() {
+            self.arm(fd, interest);
+        }
 
-        if let Some(key) = popped {
-            let mut op = key.borrow();
-            if op.extra_mut().as_poll_mut().handle_event(fd) {
-                match { op.carrier.operate() } {
-                    Poll::Pending => {
-                        let extra = op.extra_mut().as_poll_mut();
-                        extra.reset();
-                        if extra.track.len() == 1 {
-                            let arg = extra.track[0].arg;
-                            drop(op);
-                            self.queue_submit(key, arg, true);
-                        } else {
-                            let track_args: Multi<WaitArg> =
-                                extra.track.iter().map(|t| t.arg).collect();
-                            let len = track_args.len();
-                            drop(op);
-                            for (i, arg) in track_args.into_iter().enumerate() {
-                                if i + 1 == len {
-                                    self.queue_submit(key, arg, true);
-                                    break;
-                                }
-                                self.queue_submit(key.clone(), arg, true);
-                            }
-                        }
-                    }
-                    Poll::Ready(res) => {
-                        op.set_result(res);
-                    }
-                }
+        let mut op = key.borrow();
+        if !op.extra_mut().as_poll_mut().handle_event(fd) {
+            return;
+        }
+        let res = op.carrier.operate();
+        match res {
+            // Submit all fds back to the front of the queue.
+            Poll::Pending => {
+                let extra = op.extra_mut().as_poll_mut();
+                extra.reset();
+                let args = extra.track.iter().map(|t| t.arg).collect();
+                drop(op);
+                self.submit_all(key, args, true);
+            }
+            Poll::Ready(res) => {
+                drop(op);
+                Entry::new(key, res).notify();
             }
         }
-        Ok(())
+    }
+
+    #[cfg(aio)]
+    fn dispatch_aio_event(&mut self, user_data: usize) {
+        // SAFETY: the key is leaked when the AIO is submitted.
+        let key = unsafe { crate::key::BorrowedKey::from_raw(user_data) };
+        let op_type = key.borrow().carrier.op_type();
+        if let Some(OpType::Aio(aiocbp)) = op_type {
+            let res = match unsafe { libc::aio_error(aiocbp.as_ptr()) } {
+                libc::EINPROGRESS => return,
+                _ => syscall!(libc::aio_return(aiocbp.as_ptr())),
+            };
+            // SAFETY: the AIO is completed, and we take back the leaked key.
+            let key = unsafe { ErasedKey::from_raw(user_data) };
+            Entry::new(key, res).notify();
+        }
+    }
+
+    fn dispatch(&mut self, ev: &libc::kevent) {
+        match ev.filter {
+            // It only interrupts the waiting.
+            libc::EVFILT_USER => {}
+            #[cfg(aio)]
+            libc::EVFILT_AIO => self.dispatch_aio_event(ev.udata as usize),
+            _ if (ev.flags & libc::EV_ERROR) != 0 => {
+                if ev.data != 0 {
+                    self.handle_change_error(ev);
+                }
+            }
+            libc::EVFILT_READ => self.dispatch_fd_event(ev.ident as _, Interest::Readable),
+            libc::EVFILT_WRITE => self.dispatch_fd_event(ev.ident as _, Interest::Writable),
+            _ => {}
+        }
     }
 
     pub fn poll(&mut self, mut timeout: Option<Duration>) -> io::Result<()> {
@@ -463,108 +551,29 @@ impl Driver {
             timeout = Some(Duration::ZERO);
         }
 
-        let mut ts = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        let tsp = match timeout {
-            Some(dur) => {
-                ts.tv_sec = dur.as_secs().min(i64::MAX as u64) as libc::time_t;
-                ts.tv_nsec = dur.subsec_nanos() as _;
-                &ts as *const libc::timespec
-            }
-            None => std::ptr::null(),
-        };
-
-        let nchanges = self.changes.len();
-        let changelist = if nchanges == 0 {
-            std::ptr::null()
-        } else {
-            self.changes.as_ptr()
-        };
-
-        self.events.clear();
-        let nr = unsafe {
-            libc::kevent(
-                self.notify.kq.as_raw_fd(),
-                changelist,
-                nchanges as _,
-                self.events.as_mut_ptr(),
-                self.events.capacity() as _,
-                tsp,
-            )
-        };
-        self.changes.clear();
+        let res = self.kevent(timeout);
         self.notify.set_awake();
+        let interrupted = match res {
+            Ok(()) => false,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => true,
+            Err(e) => return Err(e),
+        };
 
-        if nr == -1 {
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EINTR) {
-                return Ok(());
-            }
-            return Err(err);
-        }
-
-        unsafe {
-            self.events.set_len(nr as usize);
-        }
-
-        if nr == 0 {
-            if self.poll_completed() {
-                return Ok(());
-            }
-            if timeout_is_some {
-                return Err(io::Error::from_raw_os_error(libc::ETIMEDOUT));
-            }
-            return Ok(());
-        } else if has_completed {
-            self.poll_completed();
+        // An op may have completed in the thread pool while waiting, whose
+        // wakeup has been consumed. Always check the completions.
+        let completed = self.poll_completed();
+        if self.events.is_empty() && !completed && !interrupted && timeout_is_some {
+            return Err(io::Error::from_raw_os_error(libc::ETIMEDOUT));
         }
 
-        let events = std::mem::take(&mut self.events);
-        let mut first_err = None;
-        for ev in events.iter() {
-            // Internal cross-thread wakeup event.
-            if ev.filter == libc::EVFILT_USER {
-                continue;
-            }
-            // Error returned for a batched changelist entry (e.g. ENOENT/EPIPE on EV_DELETE).
-            if (ev.flags & libc::EV_ERROR) != 0 && ev.data != 0 {
-                let code = ev.data as i32;
-                if code == libc::ENOENT || code == libc::EPIPE || code == libc::EBADF {
-                    continue;
-                }
-            }
-            #[cfg(aio)]
-            if ev.filter == libc::EVFILT_AIO {
-                let key_raw = ev.udata as usize;
-                let key = unsafe { crate::key::BorrowedKey::from_raw(key_raw) };
-                let mut op = key.borrow();
-                if let Some(OpType::Aio(aiocbp)) = op.carrier.op_type() {
-                    drop(op);
-                    let err = unsafe { libc::aio_error(aiocbp.as_ptr()) };
-                    let res = match err {
-                        libc::EINPROGRESS => continue,
-                        _ => syscall!(libc::aio_return(aiocbp.as_ptr())),
-                    };
-                    let key = unsafe { ErasedKey::from_raw(key_raw) };
-                    Entry::new(key, res).notify();
-                }
-                continue;
-            }
-            let fd = ev.ident as RawFd;
-            if let Err(e) = self.dispatch_fd_event(fd, ev.filter)
-                && first_err.is_none()
-            {
-                first_err = Some(e);
-            }
+        // Don't move the list out, or it is lost if an op panics.
+        for i in 0..self.events.len() {
+            let ev = self.events[i];
+            self.dispatch(&ev);
         }
-        self.events = events;
-        if let Some(e) = first_err {
-            Err(e)
-        } else {
-            Ok(())
-        }
+        // Clear the notification state to avoid empty loops.
+        self.notify.set_awake();
+        Ok(())
     }
 
     pub fn waker(&self) -> Waker {

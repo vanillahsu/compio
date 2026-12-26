@@ -1,0 +1,269 @@
+//! Regression tests for the direct kqueue backend: no wakeup may be lost, and
+//! there should be no spurious one.
+
+#![cfg(kqueue)]
+
+use std::{
+    io::{self, Write},
+    os::{
+        fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd},
+        unix::net::UnixStream,
+    },
+    panic::{AssertUnwindSafe, catch_unwind},
+    task::Poll,
+    time::{Duration, Instant},
+};
+
+use compio_buf::BufResult;
+use compio_driver::{
+    Decision, Key, OpCode, OpType, PollOpCode, Proactor, PushEntry, SharedFd,
+    op::{Asyncify, Interest, PollOnce, Read, Recv, RecvFlags},
+};
+
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+fn pair() -> (SharedFd<UnixStream>, UnixStream) {
+    let (a, b) = UnixStream::pair().unwrap();
+    a.set_nonblocking(true).unwrap();
+    (SharedFd::new(a), b)
+}
+
+fn recv(fd: &SharedFd<UnixStream>, len: usize) -> Recv<Vec<u8>, SharedFd<UnixStream>> {
+    Recv::new(fd.clone(), Vec::with_capacity(len), RecvFlags::empty())
+}
+
+fn submit<T: OpCode + 'static>(driver: &mut Proactor, op: T) -> Key<T> {
+    match driver.push(op) {
+        PushEntry::Pending(key) => key,
+        PushEntry::Ready(_) => panic!("the op should be pending"),
+    }
+}
+
+fn wait<T: OpCode>(driver: &mut Proactor, mut key: Key<T>) -> io::Result<usize> {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        match driver.pop(key) {
+            PushEntry::Ready(BufResult(res, _)) => return res,
+            PushEntry::Pending(k) => key = k,
+        }
+        assert!(Instant::now() < deadline, "the op stalled");
+        match driver.poll(Some(Duration::from_millis(100))) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => {}
+            Err(e) => panic!("poll failed: {e}"),
+        }
+    }
+}
+
+fn run<T: OpCode + 'static>(driver: &mut Proactor, op: T) -> io::Result<usize> {
+    let key = submit(driver, op);
+    wait(driver, key)
+}
+
+/// Wait for the fd of the driver, as an external event loop does.
+fn driver_readable(driver: &Proactor, timeout: Duration) -> bool {
+    let mut fd = libc::pollfd {
+        fd: driver.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    unsafe { libc::poll(&mut fd, 1, timeout.as_millis() as _) == 1 }
+}
+
+#[test]
+fn read_remaining_data() {
+    let mut driver = Proactor::new().unwrap();
+    let (a, mut b) = pair();
+    b.write_all(&[0; 8]).unwrap();
+    for _ in 0..2 {
+        let op = Read::new(a.clone(), Vec::with_capacity(4));
+        assert_eq!(run(&mut driver, op).unwrap(), 4);
+    }
+}
+
+#[test]
+fn poll_ready_fd_repeatedly() {
+    let mut driver = Proactor::new().unwrap();
+    let (a, mut b) = pair();
+    b.write_all(&[0]).unwrap();
+    for _ in 0..3 {
+        for interest in [Interest::Readable, Interest::Writable] {
+            run(&mut driver, PollOnce::new(a.clone(), interest)).unwrap();
+        }
+    }
+}
+
+#[test]
+fn one_event_for_many_waiters() {
+    let mut driver = Proactor::new().unwrap();
+    let (a, mut b) = pair();
+    let keys = [(); 4].map(|_| submit(&mut driver, recv(&a, 4)));
+    b.write_all(&[0; 16]).unwrap();
+    for key in keys {
+        assert_eq!(wait(&mut driver, key).unwrap(), 4);
+    }
+}
+
+#[test]
+fn eof_for_many_waiters() {
+    let mut driver = Proactor::new().unwrap();
+    let (a, b) = pair();
+    let keys = [(); 4].map(|_| submit(&mut driver, recv(&a, 4)));
+    drop(b);
+    for key in keys {
+        assert_eq!(wait(&mut driver, key).unwrap(), 0);
+    }
+}
+
+#[test]
+fn cancel_one_of_waiters() {
+    let mut driver = Proactor::new().unwrap();
+    let (a, mut b) = pair();
+    let first = submit(&mut driver, recv(&a, 4));
+    let second = submit(&mut driver, recv(&a, 4));
+    assert!(driver.cancel(first).is_none());
+    b.write_all(&[0; 4]).unwrap();
+    assert_eq!(wait(&mut driver, second).unwrap(), 4);
+
+    // The registration is deleted with the last waiter, and then added back.
+    let key = submit(&mut driver, recv(&a, 4));
+    assert!(driver.cancel(key).is_none());
+    let key = submit(&mut driver, recv(&a, 4));
+    b.write_all(&[0; 4]).unwrap();
+    assert_eq!(wait(&mut driver, key).unwrap(), 4);
+}
+
+/// The fd is not attached to the driver, which is allowed for polling.
+#[test]
+fn reuse_fd_without_attach() {
+    let mut driver = Proactor::new().unwrap();
+    // Choose a large number, or it may be taken by other tests.
+    let (placeholder, _) = pair();
+    let raw = unsafe { libc::fcntl(placeholder.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 200) };
+    assert!(raw >= 200);
+    for _ in 0..2 {
+        let (a, mut b) = pair();
+        // It closes the fd used in the last iteration.
+        assert_eq!(unsafe { libc::dup2(a.as_raw_fd(), raw) }, raw);
+        let fd = unsafe { BorrowedFd::borrow_raw(raw) };
+        let op = Recv::new(fd, Vec::<u8>::with_capacity(4), RecvFlags::empty());
+        let key = submit(&mut driver, op);
+        b.write_all(&[0; 4]).unwrap();
+        assert_eq!(wait(&mut driver, key).unwrap(), 4);
+    }
+    drop(unsafe { OwnedFd::from_raw_fd(raw) });
+}
+
+#[test]
+fn flush_submits_changes() {
+    let mut driver = Proactor::new().unwrap();
+    let (a, mut b) = pair();
+    let key = submit(&mut driver, recv(&a, 4));
+    assert!(!driver.flush());
+    assert!(!driver_readable(&driver, Duration::ZERO));
+    b.write_all(&[0; 4]).unwrap();
+    assert!(driver_readable(&driver, TIMEOUT));
+    driver.poll(Some(Duration::ZERO)).unwrap();
+    assert!(matches!(driver.pop(key), PushEntry::Ready(_)));
+}
+
+#[test]
+fn flush_reports_failed_change() {
+    let mut driver = Proactor::new().unwrap();
+    let fd = unsafe { BorrowedFd::borrow_raw(RawFd::MAX >> 8) };
+    let key = submit(&mut driver, PollOnce::new(fd, Interest::Readable));
+    assert!(driver.flush());
+    let err = wait(&mut driver, key).unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::EBADF));
+}
+
+/// The number of failures is larger than the default size of the event list.
+#[test]
+fn many_failed_changes() {
+    let mut driver = Proactor::builder().capacity(1).build().unwrap();
+    let bad = unsafe { BorrowedFd::borrow_raw(100_000) };
+    let keys = (0..200)
+        .map(|_| submit(&mut driver, PollOnce::new(bad, Interest::Readable)))
+        .collect::<Vec<_>>();
+    let (a, _b) = pair();
+    let good = submit(&mut driver, PollOnce::new(a, Interest::Writable));
+    for key in keys {
+        let err = wait(&mut driver, key).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EBADF));
+    }
+    wait(&mut driver, good).unwrap();
+}
+
+#[test]
+fn blocking_op_completes_while_waiting() {
+    let mut driver = Proactor::new().unwrap();
+    let op = Asyncify::new(|| {
+        std::thread::sleep(Duration::from_millis(100));
+        BufResult(Ok(1), ())
+    });
+    let key = submit(&mut driver, op);
+    driver.poll(Some(TIMEOUT)).unwrap();
+    assert!(matches!(driver.pop(key), PushEntry::Ready(_)));
+}
+
+struct PanicOp(SharedFd<UnixStream>);
+
+unsafe impl PollOpCode for PanicOp {
+    type Control = ();
+
+    fn pre_submit(&mut self, _: &mut Self::Control) -> io::Result<Decision> {
+        Ok(Decision::wait_writable(self.0.as_raw_fd()))
+    }
+
+    fn op_type(&mut self, _: &mut Self::Control) -> Option<OpType> {
+        Some(OpType::fd(self.0.as_raw_fd()))
+    }
+
+    fn operate(&mut self, _: &mut Self::Control) -> Poll<io::Result<usize>> {
+        panic!("expected panic")
+    }
+}
+
+#[test]
+fn usable_after_panic() {
+    let mut driver = Proactor::new().unwrap();
+    let (a, _b) = pair();
+    let _key = submit(&mut driver, PanicOp(a.clone()));
+    catch_unwind(AssertUnwindSafe(|| driver.poll(Some(TIMEOUT)))).unwrap_err();
+    run(&mut driver, PollOnce::new(a, Interest::Writable)).unwrap();
+}
+
+#[test]
+fn no_spurious_wakeup() {
+    const WAIT: Duration = Duration::from_millis(100);
+
+    let mut driver = Proactor::new().unwrap();
+    let (a, mut b) = pair();
+    let key = submit(&mut driver, recv(&a, 4));
+    let waker = driver.waker();
+    driver.update_waker(&key, &waker);
+    b.write_all(&[0; 4]).unwrap();
+    driver.poll(Some(TIMEOUT)).unwrap();
+    assert!(matches!(driver.pop(key), PushEntry::Ready(_)));
+
+    // The first iteration is after the waker of the driver is called by the op,
+    // and there is no waiter for the data in all iterations.
+    for _ in 0..3 {
+        b.write_all(&[0]).unwrap();
+        let start = Instant::now();
+        let err = driver.poll(Some(WAIT)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() >= WAIT);
+    }
+}
+
+#[test]
+fn huge_timeout() {
+    for timeout in [Duration::from_secs(1 << 31), Duration::MAX] {
+        let mut driver = Proactor::new().unwrap();
+        let (a, _b) = pair();
+        let key = submit(&mut driver, PollOnce::new(a, Interest::Writable));
+        driver.poll(Some(timeout)).unwrap();
+        assert!(matches!(driver.pop(key), PushEntry::Ready(_)));
+    }
+}
