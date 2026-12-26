@@ -20,7 +20,10 @@ use std::{
 use compio_buf::BufResult;
 use compio_driver::{
     AsSocketState, Decision, Extra, Key, OpCode, OpType, PollOpCode, Proactor, PushEntry, SharedFd,
-    op::{Asyncify, Interest, PollOnce, Read, Recv, RecvFlags, Send, SendFlags, SendVectored},
+    op::{
+        Asyncify, Interest, PollOnce, Read, Recv, RecvFlags, Send, SendFlags, SendVectored,
+        Write as WriteOp, WriteVectored,
+    },
 };
 
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -557,4 +560,72 @@ fn close_peer_of_full_socket() {
 
     a.full.set(true);
     run(&mut driver, send(&a, 4)).unwrap_err();
+}
+
+fn pipe(nonblocking: bool) -> (File, SharedFd<OwnedFd>) {
+    let (r, w) = rustix::pipe::pipe().unwrap();
+    if nonblocking {
+        rustix::fs::fcntl_setfl(&w, rustix::fs::OFlags::NONBLOCK).unwrap();
+    }
+    (r.into(), SharedFd::new(w))
+}
+
+#[test]
+fn small_write_does_not_wait() {
+    let mut driver = Proactor::new().unwrap();
+    let (mut r, w) = pipe(true);
+
+    assert!(matches!(
+        driver.push(WriteOp::new(w.clone(), vec![1; 4])),
+        PushEntry::Ready(BufResult(Ok(4), _))
+    ));
+    assert!(matches!(
+        driver.push(WriteVectored::new(w.clone(), [vec![2; 2], vec![3; 2]])),
+        PushEntry::Ready(BufResult(Ok(4), _))
+    ));
+    let mut buf = [0; 8];
+    r.read_exact(&mut buf).unwrap();
+    assert_eq!(buf, [1, 1, 1, 1, 2, 2, 3, 3]);
+
+    // A large one waits first.
+    let key = submit(&mut driver, WriteOp::new(w, vec![0; 4097]));
+    assert_eq!(wait(&mut driver, key).unwrap(), 4097);
+}
+
+#[test]
+fn write_to_full_pipe() {
+    let mut driver = Proactor::new().unwrap();
+    let (mut r, w) = pipe(true);
+
+    let mut written = 0;
+    let key = loop {
+        match driver.push(WriteOp::new(w.clone(), vec![0; 4096])) {
+            PushEntry::Ready(res) => written += res.0.unwrap(),
+            PushEntry::Pending(key) => break key,
+        }
+    };
+    let err = driver.poll(Some(Duration::from_millis(20))).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+
+    r.read_exact(&mut vec![0; written]).unwrap();
+    let len = wait(&mut driver, key).unwrap();
+    r.read_exact(&mut vec![0; len]).unwrap();
+
+    drop(r);
+    let PushEntry::Ready(res) = driver.push(WriteOp::new(w, vec![0; 4])) else {
+        panic!("the op should fail immediately");
+    };
+    assert_eq!(res.0.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+}
+
+/// A write to a blocking pipe should never block the driver.
+#[test]
+fn write_to_blocking_pipe() {
+    let mut driver = Proactor::new().unwrap();
+    let (mut r, w) = pipe(false);
+    let key = submit(&mut driver, WriteOp::new(w.clone(), vec![0; 4]));
+    assert_eq!(wait(&mut driver, key).unwrap(), 4);
+    let key = submit(&mut driver, WriteVectored::new(w, [vec![0; 2], vec![0; 2]]));
+    assert_eq!(wait(&mut driver, key).unwrap(), 4);
+    r.read_exact(&mut [0; 8]).unwrap();
 }

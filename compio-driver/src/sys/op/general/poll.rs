@@ -1,4 +1,7 @@
-use rustix::io::{pread, preadv, pwrite, pwritev, read, readv, write, writev};
+use rustix::{
+    fs::{OFlags, fcntl_getfl},
+    io::{pread, preadv, pwrite, pwritev, read, readv, write, writev},
+};
 
 use crate::{Decision, OpType, PollOpCode as OpCode, sys::op::*};
 
@@ -129,11 +132,33 @@ unsafe impl<T: IoVectoredBufMut, S: AsFd> OpCode for ReadVectored<T, S> {
     }
 }
 
+/// Try to write `len` bytes immediately, which usually succeeds.
+///
+/// It always waits first if the fd is blocking, such as the stdin of a child
+/// process. So does a large write, because it is likely to fill the pipe, and
+/// the writer would fail once each time before waiting for the reader.
+fn decide_write(
+    fd: BorrowedFd<'_>,
+    len: usize,
+    write: impl FnMut() -> io::Result<usize>,
+) -> io::Result<Decision> {
+    const MAX_LEN: usize = 4096;
+
+    if len <= MAX_LEN && fcntl_getfl(fd)?.contains(OFlags::NONBLOCK) {
+        decide(fd.as_raw_fd(), Interest::Writable, write)
+    } else {
+        Ok(Decision::wait_writable(fd.as_raw_fd()))
+    }
+}
+
 unsafe impl<T: IoBuf, S: AsFd> OpCode for Write<T, S> {
     type Control = ();
 
     fn pre_submit(&mut self, _: &mut Self::Control) -> io::Result<Decision> {
-        Ok(Decision::wait_writable(self.fd.as_fd().as_raw_fd()))
+        let fd = self.fd.as_fd();
+        decide_write(fd, self.buffer.buf_len(), || {
+            Ok(write(fd, self.buffer.as_init())?)
+        })
     }
 
     fn op_type(&mut self, _: &mut Self::Control) -> Option<OpType> {
@@ -152,8 +177,11 @@ unsafe impl<T: IoVectoredBuf, S: AsFd> OpCode for WriteVectored<T, S> {
         ctrl.slices = self.buffer.sys_slices();
     }
 
-    fn pre_submit(&mut self, _: &mut Self::Control) -> io::Result<Decision> {
-        Ok(Decision::wait_writable(self.fd.as_fd().as_raw_fd()))
+    fn pre_submit(&mut self, control: &mut Self::Control) -> io::Result<Decision> {
+        let fd = self.fd.as_fd();
+        decide_write(fd, self.buffer.total_len(), || {
+            Ok(writev(fd, control.io_slices())?)
+        })
     }
 
     fn op_type(&mut self, _: &mut Self::Control) -> Option<OpType> {
