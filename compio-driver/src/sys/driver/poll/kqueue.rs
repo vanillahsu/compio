@@ -374,7 +374,11 @@ impl Driver {
             ev.flags |= libc::EV_RECEIPT;
         }
         if self.kevent(Some(Duration::ZERO)).is_err() {
-            // The changes are kept, and `poll` will retry.
+            // The changes are kept, and `poll` will retry. It should wait for
+            // events instead of the results of the changes.
+            for ev in &mut self.changes {
+                ev.flags &= !libc::EV_RECEIPT;
+            }
             return false;
         }
         let mut success = true;
@@ -503,10 +507,7 @@ impl Driver {
                 drop(op);
                 self.submit_all(key, args, true);
             }
-            Poll::Ready(res) => {
-                drop(op);
-                Entry::new(key, res).notify();
-            }
+            Poll::Ready(res) => op.set_result(res),
         }
     }
 
