@@ -85,9 +85,16 @@ async fn read_with_ancillary_flags() -> std::io::Result<()> {
 async fn large_transfer() -> std::io::Result<()> {
     const LEN: usize = 4 << 20;
 
-    let (client, server) = std::os::unix::net::UnixStream::pair()?;
-    let mut client = UnixStream::from_std(client)?;
-    let mut server = UnixStream::from_std(server)?;
+    let dir = tempfile::Builder::new()
+        .prefix("compio-uds-tests")
+        .tempdir()
+        .unwrap();
+    let sock_path = dir.path().join("connect.sock");
+
+    let listener = UnixListener::bind(&sock_path).await?;
+
+    let (mut client, (mut server, _)) =
+        futures_util::try_join!(UnixStream::connect(&sock_path), listener.accept()).unwrap();
 
     let data = (0..LEN).map(|i| (i / 7 % 251) as u8).collect::<Vec<_>>();
     let expected = data.clone();
