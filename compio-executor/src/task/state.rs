@@ -9,8 +9,8 @@ use compio_log::trace;
 /// Executor has scheduled the task to run, but it is not running.
 const SCHEDULED: usize = 1 << 0;
 
-/// A waker is scheduling from remote.
-const SCHEDULING: usize = 1 << 1;
+/// The executor has not dropped the task yet.
+const NOT_DROPPED: usize = 1 << 1;
 
 /// Not in the process of cloning and setting a waker to the task.
 const NOT_SETTING_WAKER: usize = 1 << 2;
@@ -49,13 +49,13 @@ impl Debug for Snapshot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Snapshot")
             .field("count", &self.count())
-            .field("scheduling", &self.is_scheduling())
             .field("scheduled", &self.is_scheduled())
             .field("setting_waker", &self.is_setting_waker())
             .field("has_waker", &self.has_waker())
             .field("completed", &self.is_completed())
             .field("joinable", &self.is_joinable())
             .field("cancelled", &self.is_cancelled())
+            .field("dropped", &self.is_dropped())
             .finish()
     }
 }
@@ -84,7 +84,7 @@ impl Consistency for Weak {
 impl State {
     /// Create a state with two given count.
     pub(crate) fn new<const N: usize>() -> Self {
-        const INIT: usize = NOT_SETTING_WAKER | NOT_CANCELLED | JOINABLE;
+        const INIT: usize = NOT_SETTING_WAKER | NOT_CANCELLED | NOT_DROPPED | JOINABLE;
 
         Self(crate::AtomicUsize::new((N * RC_UNIT) | INIT))
     }
@@ -105,16 +105,10 @@ impl State {
         }
     }
 
-    pub(crate) fn start_scheduling(&self) -> Snapshot {
-        trace!("start_scheduling");
+    pub(crate) fn set_scheduled(&self) -> Snapshot {
+        trace!("set_scheduled");
 
-        Snapshot(self.0.fetch_or(SCHEDULED | SCHEDULING, Strong::ACQ_REL))
-    }
-
-    pub(crate) fn finish_scheduling(&self) {
-        trace!("finish_scheduling");
-
-        self.0.fetch_and(!SCHEDULING, Strong::RELEASE);
+        Snapshot(self.0.fetch_or(SCHEDULED, Strong::ACQ_REL))
     }
 
     pub(crate) fn unschedule(&self) -> Snapshot {
@@ -160,9 +154,9 @@ impl State {
         Snapshot(self.0.fetch_or(flag, Strong::ACQ_REL))
     }
 
-    /// Mark as no waker & cancelled
+    /// Mark as no waker & cancelled & dropped
     pub(crate) fn set_dropped(&self) -> Snapshot {
-        const FLAG: usize = !HAS_WAKER & !NOT_CANCELLED;
+        const FLAG: usize = !HAS_WAKER & !NOT_CANCELLED & !NOT_DROPPED;
 
         trace!("set_dropped");
 
@@ -197,8 +191,8 @@ impl Snapshot {
         self.0 & SCHEDULED != 0
     }
 
-    pub(crate) fn is_scheduling(&self) -> bool {
-        self.0 & SCHEDULING != 0
+    pub(crate) fn is_dropped(&self) -> bool {
+        self.0 & NOT_DROPPED == 0
     }
 
     pub(crate) fn is_completed(&self) -> bool {

@@ -35,20 +35,17 @@ impl<'a> Remote<'a> {
     pub fn schedule(&self) {
         instrument!(compio_log::Level::TRACE, "Remote::schedule", id = ?self.header().id);
 
-        let state = self.header().state.start_scheduling();
+        let state = self.header().state.set_scheduled();
 
         trace!(?state);
 
         if state.is_scheduled() || state.is_completed() || state.is_cancelled() {
-            self.header().state.finish_scheduling();
             return;
         }
 
-        // Load shared pointer - it should always be valid since we keep it
-        // until Executor drops
-        let Some(shared) = (unsafe { self.header().shared.load(Ordering::Acquire).as_ref() })
-        else {
-            self.header().state.finish_scheduling();
+        // Keep `Shared` until we return, the executor may be dropped any time.
+        let Some(shared) = self.header().shared.upgrade() else {
+            trace!("Executor dropped");
             return;
         };
 
@@ -64,8 +61,6 @@ impl<'a> Remote<'a> {
         if let Some(ref waker) = shared.waker {
             waker.wake_by_ref();
         }
-
-        self.header().state.finish_scheduling();
     }
 
     pub unsafe fn poll<T>(&self, cx: &mut Context<'_>) -> Poll<Option<PanicResult<T>>> {

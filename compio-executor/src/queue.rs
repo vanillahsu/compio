@@ -1,4 +1,4 @@
-use std::{fmt::Debug, ptr::NonNull};
+use std::{fmt::Debug, mem::ManuallyDrop, sync::Weak};
 
 use compio_send_wrapper::SendWrapper;
 use slotmap::new_key_type;
@@ -13,8 +13,11 @@ use slotmap::SlotMap;
 use crate::UnsafeCell;
 
 /// Owns all live tasks. Only runnable tasks are linked into the FIFO.
+///
+/// The last owner of [`Shared`] may be another thread, so dropping this does
+/// nothing. The executor calls [`TaskQueue::free`] instead.
 pub struct TaskQueue {
-    inner: UnsafeCell<Inner>,
+    inner: UnsafeCell<ManuallyDrop<Inner>>,
 }
 
 assert_not_impl!(TaskQueue, Send);
@@ -55,7 +58,7 @@ struct Item {
 impl TaskQueue {
     pub fn new(size: usize) -> Self {
         Self {
-            inner: UnsafeCell::new(Inner::new(size)),
+            inner: UnsafeCell::new(ManuallyDrop::new(Inner::new(size))),
         }
     }
 
@@ -87,9 +90,19 @@ impl TaskQueue {
                 trace!(?task, "Dropping task");
 
                 unsafe { task.drop() };
-                task.wait_for_scheduling();
             }
         }
+    }
+
+    /// Free the memory of the queue.
+    ///
+    /// # Safety
+    ///
+    /// Must only be called once by `Executor`, after [`TaskQueue::clear`]. The
+    /// queue must not be used afterwards.
+    pub unsafe fn free(&self) {
+        self.inner
+            .with_mut(|inner| unsafe { ManuallyDrop::drop(&mut *inner) })
     }
 
     pub fn has_hot(&self) -> bool {
@@ -148,7 +161,7 @@ impl TaskQueue {
 
     pub fn insert<F: Future + 'static>(
         &self,
-        shared: NonNull<Shared>,
+        shared: Weak<Shared>,
         tracker: SendWrapper<()>,
         future: F,
         meta: SpawnMeta,

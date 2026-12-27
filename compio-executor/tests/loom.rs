@@ -6,7 +6,7 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-use compio_executor::Executor;
+use compio_executor::{Executor, ExecutorConfig};
 use loom::thread;
 
 fn block_on<F: Future + 'static>(exe: &Executor, f: F) -> F::Output {
@@ -149,7 +149,7 @@ fn test_cross_thread_wake() {
 /// Exercises the real `Executor` / `Remote::schedule` path with two
 /// concurrent cross-thread wakes. A message-pump task parks after each
 /// wake; loom exhaustively checks that no interleaving strands the task
-/// (W2's wake lost because W1 is still inside `finish_scheduling`).
+/// (W2's wake lost because W1 is still inside `wake`).
 #[test]
 fn test_no_lost_cross_thread_wake() {
     use std::{
@@ -278,4 +278,93 @@ fn test_join_while_complete() {
             assert_eq!(joiner.join().unwrap().unwrap(), 42);
         });
     }
+}
+
+/// Wakes nothing, but fails if it is used after the executor has released it.
+/// Its allocation stays valid, since the test has another reference.
+struct ExecutorWaker(loom::sync::atomic::AtomicUsize);
+
+impl std::task::Wake for ExecutorWaker {
+    fn wake(self: std::sync::Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &std::sync::Arc<Self>) {
+        // The test stores to it after `end`, so loom tries both orders.
+        self.0.load(loom::sync::atomic::Ordering::Relaxed);
+        assert!(
+            std::sync::Arc::strong_count(self) > 1,
+            "the waker of the executor is used after it is dropped",
+        );
+    }
+}
+
+/// Wake a task `N` times, each in another thread, while `end` runs. The task
+/// returns `Ready` in its second poll.
+fn wake_during<const N: usize>(end: fn(Executor)) {
+    use std::{cell::Cell, rc::Rc, sync::Arc};
+
+    // Without the bound, three threads take minutes.
+    let mut model = loom::model::Builder::new();
+    if N > 1 {
+        model.preemption_bound = Some(3);
+    }
+    model.check(move || {
+        let exe_waker = Arc::new(ExecutorWaker(loom::sync::atomic::AtomicUsize::new(0)));
+        let exe = Executor::with_config(ExecutorConfig {
+            local_queue_size: 1,
+            waker: Some(exe_waker.clone().into()),
+            ..Default::default()
+        });
+
+        let waker = Rc::new(Cell::new(None::<Waker>));
+        let saved = waker.clone();
+        let mut polled = false;
+        exe.spawn(poll_fn(move |cx| {
+            if polled {
+                return Poll::Ready(());
+            }
+            polled = true;
+            saved.set(Some(cx.waker().clone()));
+            Poll::Pending
+        }))
+        .detach();
+        exe.tick();
+
+        let waker = waker.take().unwrap();
+        let threads = [(); N].map(|_| {
+            let waker = waker.clone();
+            thread::spawn(move || waker.wake())
+        });
+        drop(waker);
+
+        end(exe);
+        exe_waker.0.store(1, loom::sync::atomic::Ordering::Relaxed);
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert_eq!(
+            Arc::strong_count(&exe_waker),
+            1,
+            "the executor is not freed"
+        );
+    });
+}
+
+#[test]
+fn test_wake_while_executor_drops() {
+    wake_during::<1>(drop);
+}
+
+#[test]
+fn test_two_wakes_while_executor_drops() {
+    wake_during::<2>(drop);
+}
+
+#[test]
+fn test_wake_while_task_completes() {
+    wake_during::<1>(|exe| {
+        exe.tick();
+        drop(exe);
+    });
 }

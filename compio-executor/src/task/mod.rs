@@ -5,7 +5,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     pin::Pin,
     ptr::{self, NonNull, drop_in_place},
-    sync::atomic::Ordering::*,
+    sync::Weak,
     task::{Context, Poll, Waker, ready},
 };
 
@@ -13,13 +13,13 @@ use compio_log::{debug, instrument, trace};
 use compio_send_wrapper::SendWrapper;
 
 use crate::{
-    AtomicPtr, PanicResult, Shared, UnsafeCell,
+    PanicResult, Shared, UnsafeCell,
     console::{SpawnMeta, TaskSpan, WakerOp},
     queue::TaskId,
     task::{
         local::Local,
         remote::Remote,
-        state::{State, Strong, Weak},
+        state::{State, Strong},
     },
     util::{panic_guard, transpose},
 };
@@ -35,12 +35,10 @@ pub(crate) struct Task(NonNull<Header>);
 impl Debug for Task {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let id = self.header().id;
-        let state = self.header().state.load::<Weak>();
-        let shared = self.header().shared.load(Relaxed);
+        let state = self.header().state.load::<state::Weak>();
         f.debug_struct("Task")
             .field("id", &id)
             .field("state", &state)
-            .field("shared", &shared)
             .finish()
     }
 }
@@ -59,7 +57,9 @@ struct Header {
     state: State,
     vtable: &'static TaskVtable,
     tracker: ManuallyDrop<SendWrapper<()>>,
-    shared: AtomicPtr<Shared>,
+    /// Valid for wakers in other threads, even if the executor is dropped at
+    /// the same time.
+    shared: Weak<Shared>,
     waker: UnsafeCell<MaybeUninit<Waker>>,
     /// Zero-sized unless the `console` feature is enabled.
     span: TaskSpan,
@@ -173,7 +173,7 @@ impl<F: Future + 'static> TaskAlloc<F> {
 impl Task {
     pub fn new<F: Future + 'static, const N: usize>(
         id: TaskId,
-        shared: NonNull<Shared>,
+        shared: Weak<Shared>,
         tracker: SendWrapper<()>,
         future: F,
         meta: SpawnMeta,
@@ -184,7 +184,7 @@ impl Task {
                 state: State::new::<N>(),
                 vtable: TaskAlloc::<F>::VTABLE,
                 tracker: ManuallyDrop::new(tracker),
-                shared: AtomicPtr::new(shared.as_ptr()),
+                shared,
                 waker: UnsafeCell::new(MaybeUninit::uninit()),
                 span: TaskSpan::new::<F>(meta),
             },
@@ -332,8 +332,8 @@ impl Task {
     // drop the future, result and/or waker, but the memory will be
     // deallocated when the reference count reaches 0.
     //
-    // The shared pointer is also set to null to prevent any further scheduling
-    // or waker setting.
+    // The task is also marked as dropped and cancelled to prevent any further
+    // scheduling or waker setting.
     //
     // # Safety
     //
@@ -347,8 +347,6 @@ impl Task {
             "drop should only be called by Executor"
         );
         let state = header.state.set_dropped();
-
-        header.shared.store(ptr::null_mut(), Release);
 
         // Dropping the future/result and waker during unwinding on
         // unwind-unsafe types could trigger a second panic. Skip
@@ -386,25 +384,6 @@ impl Task {
         state.is_completed() || state.is_cancelled()
     }
 
-    /// Wait for wakers to finish scheduling, if any. This is necessary for
-    /// `Executor` to drop `Shared` since scheduling requires it.
-    pub(crate) fn wait_for_scheduling(&self) {
-        let header = self.header();
-
-        // Wait for any ongoing scheduling to complete.
-        // We MUST do this to prevent use-after-free when we drop Shared.
-        // This is safe in Executor::drop context because:
-        // 1. All tasks have been cleared, so no new scheduling from task
-        //    execution
-        // 2. Only external wakers (from other threads) might still be
-        //    scheduling
-        // 3. Those wakers will see the null pointer and return early
-        // 4. We only need to wait for ones that already loaded the pointer
-        while header.state.load::<Strong>().is_scheduling() {
-            crate::hint::spin_loop();
-        }
-    }
-
     fn header(&self) -> &Header {
         unsafe { self.0.as_ref() }
     }
@@ -435,9 +414,10 @@ impl Drop for Task {
         // union, MaybeUninit). Dropping them during an existing panic could
         // trigger a second panic, which would be UB. Skip content drops but
         // still deallocate the memory, since dealloc does not run destructors
-        // on the inner types. (It does run the one of the task span of the
-        // `console` feature, which is wanted: the console would otherwise show
-        // the task as running forever.)
+        // on the inner types. (It does run the ones of the reference to
+        // `Shared` and of the task span of the `console` feature, which is
+        // wanted: the console would otherwise show the task as running
+        // forever.)
         if ::std::thread::panicking() {
             unsafe { (header.vtable.dealloc)(self.0) }
             return;
@@ -481,11 +461,9 @@ mod test {
     /// All dropping is handled manually by [`Executor`], and the memory is
     /// deallocated by [`Task`].
     ///
-    /// The `console` feature is the one exception: it puts a `tracing` span in
-    /// the header, which is dropped along with the allocation by
-    /// [`TaskAlloc::dealloc`]. Asserting the difference rather than skipping
-    /// the assertion keeps it meaningful in both configurations.
+    /// Only the header has fields which are dropped along with the allocation
+    /// by [`TaskAlloc::dealloc`].
     ///
     /// [`Executor`]: crate::Executor
-    const _: () = assert!(needs_drop::<TaskAlloc<NeedsDrop>>() == cfg!(feature = "console"));
+    const _: () = assert!(!needs_drop::<FutureState<NeedsDrop>>());
 }

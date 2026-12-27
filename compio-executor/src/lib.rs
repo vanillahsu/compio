@@ -14,7 +14,7 @@
 use std::{
     cell::Cell,
     fmt::{self, Debug},
-    ptr::NonNull,
+    marker::PhantomData,
     sync::Arc,
     task::Waker,
     thread::Result as PanicResult,
@@ -40,10 +40,10 @@ use util::panic_guard;
 
 cfg_select! {
     loom => {
-        use loom::{cell::UnsafeCell, hint, sync::atomic::*};
+        use loom::{cell::UnsafeCell, sync::atomic::*};
     }
     _ => {
-        use std::{hint, sync::atomic::*};
+        use std::sync::atomic::*;
 
         #[repr(transparent)]
         struct UnsafeCell<T>(std::cell::UnsafeCell<T>);
@@ -115,11 +115,13 @@ impl Clock for Timer {
 /// [`Waker::wake`]: std::task::Waker::wake
 #[derive(Debug)]
 pub struct Executor {
-    ptr: NonNull<Shared>,
+    shared: Arc<Shared>,
     max_polls_per_tick: u32,
     poll_limit: Cell<u32>,
     tick_interval: Option<Duration>,
     timer: Timer,
+    /// The queue must stay on this thread, so this is not `Send`.
+    _marker: PhantomData<*const ()>,
 }
 
 /// Configuration for [`Executor`].
@@ -165,11 +167,20 @@ impl Default for ExecutorConfig {
     }
 }
 
+/// Owned by the executor. Tasks have a weak reference, because a waker may
+/// outlive the executor. A wake from another thread upgrades it, so `Shared`
+/// stays valid until the wake is done, without the executor waiting for it.
 pub(crate) struct Shared {
     waker: Option<Waker>,
     sync: SegQueue<TaskId>,
     pending: AtomicUsize,
     queue: SendWrapper<TaskQueue>,
+}
+
+impl Debug for Shared {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Shared").finish_non_exhaustive()
+    }
 }
 
 impl Shared {
@@ -203,19 +214,20 @@ impl Executor {
 
     /// Create a new executor with config.
     pub fn with_config(config: ExecutorConfig) -> Self {
-        let ptr = Box::into_raw(Box::new(Shared {
+        let shared = Arc::new(Shared {
             waker: config.waker,
             sync: SegQueue::new(),
             pending: AtomicUsize::new(0),
             queue: SendWrapper::new(TaskQueue::new(config.local_queue_size)),
-        }));
+        });
 
         let mut executor = Self {
-            ptr: unsafe { NonNull::new_unchecked(ptr) },
+            shared,
             max_polls_per_tick: config.max_polls_per_tick,
             poll_limit: Cell::default(),
             tick_interval: None,
             timer: config.timer,
+            _marker: PhantomData,
         };
         executor.set_tick_interval(config.tick_interval);
         executor
@@ -249,11 +261,9 @@ impl Executor {
     /// [`spawn`]: Self::spawn
     /// [`tokio-console`]: crate::console
     pub fn spawn_at<F: Future + 'static>(&self, fut: F, meta: SpawnMeta) -> JoinHandle<F::Output> {
-        let shared = self.shared();
-        let tracker = shared.queue.tracker();
-        // SAFETY: The executor cannot be sent to another thread.
-        let queue = unsafe { shared.queue.get_unchecked() };
-        let task = queue.insert(self.ptr, tracker, fut, meta);
+        let tracker = self.shared.queue.tracker();
+        let shared = Arc::downgrade(&self.shared);
+        let task = self.queue().insert(shared, tracker, fut, meta);
 
         JoinHandle::new(task)
     }
@@ -266,7 +276,7 @@ impl Executor {
     /// Return whether the ready queue is still nonempty after the tick.
     pub fn tick(&self) -> bool {
         let queue = self.queue();
-        self.shared().drain_sync(|id| queue.make_hot(id));
+        self.shared.drain_sync(|id| queue.make_hot(id));
 
         let limit = self.poll_limit.get();
         if let Some(target) = self.tick_interval {
@@ -328,7 +338,6 @@ impl Executor {
                 // SAFETY: The task was not in the queue when it was cleared, so
                 // it is not dropped yet.
                 unsafe { task.drop() };
-                task.wait_for_scheduling();
             }
         }
 
@@ -362,26 +371,24 @@ impl Executor {
         instrument!(compio_log::Level::TRACE, "Executor::drop");
         trace!("Dropping Executor");
 
-        self.shared().drain_sync(|_| {});
+        self.shared.drain_sync(|_| {});
         unsafe { self.queue().clear() };
-    }
-
-    #[inline(always)]
-    fn shared(&self) -> &Shared {
-        unsafe { self.ptr.as_ref() }
     }
 
     #[inline(always)]
     fn queue(&self) -> &TaskQueue {
         // SAFETY: Executor is single threaded
-        unsafe { self.shared().queue.get_unchecked() }
+        unsafe { self.shared.queue.get_unchecked() }
     }
 }
 
 impl Drop for Executor {
     fn drop(&mut self) {
         self.clear();
-        unsafe { drop(Box::from_raw(self.ptr.as_ptr())) };
+        // SAFETY: All tasks are dropped, so their wakers don't use the queue
+        // any more. A wake in another thread may still hold `Shared`, but it
+        // never uses the queue.
+        unsafe { self.queue().free() };
     }
 }
 

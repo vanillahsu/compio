@@ -2,7 +2,6 @@ use std::{
     marker::PhantomData,
     mem::MaybeUninit,
     ptr::NonNull,
-    sync::atomic::Ordering::*,
     task::{Context, Poll, Waker},
 };
 
@@ -39,15 +38,17 @@ impl<'a> Local<'a> {
     pub fn schedule(&self) {
         instrument!(compio_log::Level::TRACE, "Local::schedule", id = ?self.header().id);
 
-        // Load shared pointer atomically - it may be null if cancelled
-        // `Relaxed` is fine here since we're on the same thread as `Executor`,
-        // there's no way to schedule as task while it's being dropped
-        let Some(shared) = (unsafe { self.header().shared.load(Relaxed).as_ref() }) else {
-            trace!("Executor dropped");
+        // The executor drops the task in this thread, so `Weak` is fine. If the
+        // waker of the `JoinHandle` panics, the task is only completed.
+        let state = self.state();
+        if state.is_completed() || state.is_dropped() {
+            trace!(?state, "Nothing to schedule");
             return;
-        };
+        }
 
-        trace!("Not dropped");
+        // SAFETY: The executor is alive, since it drops all tasks before it is
+        // dropped.
+        let shared = unsafe { &*self.header().shared.as_ptr() };
 
         // SAFETY: Type invariant
         let queue = unsafe { shared.queue.get_unchecked() };
