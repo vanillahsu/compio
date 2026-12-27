@@ -8,6 +8,7 @@ use std::{
     pin::pin,
     sync::{Arc, atomic::Ordering},
     task::{Poll, Waker},
+    time::{Duration, Instant},
 };
 
 use compio_buf::{BufResult, bytes::Bytes};
@@ -302,6 +303,7 @@ impl EndpointInner {
     async fn run(&self) -> io::Result<()> {
         // Same as quinn.
         const IO_LOOP_BOUND: usize = 160;
+        const RECV_TIME_BOUND: Duration = Duration::from_micros(50);
 
         // Runs however the driver ends, including when its task is dropped.
         struct ExitGuard<'a>(&'a EndpointInner);
@@ -348,7 +350,9 @@ impl EndpointInner {
             };
             let mut keep_going = handled == IO_LOOP_BOUND;
 
-            // Drain fully, or the socket may overflow while others run.
+            // Bounded, or a flood of datagrams would block other tasks and
+            // timers. This is real time, unlike the runtime's clock.
+            let recv_start = Instant::now();
             while !closing_now && let Poll::Ready(BufResult(res, buf)) = recv.as_mut().poll(cx) {
                 match res {
                     Ok(Some(meta)) => self.state.lock().handle_data(meta, &buf),
@@ -357,6 +361,10 @@ impl EndpointInner {
                     Err(e) => return Poll::Ready(Err(e)),
                 }
                 recv.set(self.socket.recv(buf));
+                if recv_start.elapsed() >= RECV_TIME_BOUND {
+                    keep_going = true;
+                    break;
+                }
             }
 
             {
