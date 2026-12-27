@@ -207,6 +207,9 @@ pub(crate) struct Driver {
     slots: Vec<FdSlot>,
     pool: AsyncifyPool<CompletionQueue>,
     cancelled: Vec<Entry>,
+    /// The number of AIOs in flight. Their keys are leaked.
+    #[cfg(aio)]
+    aio: usize,
     drop_timeout: Duration,
 }
 
@@ -258,6 +261,8 @@ impl Driver {
             slots: Vec::new(),
             pool,
             cancelled: Vec::new(),
+            #[cfg(aio)]
+            aio: 0,
             drop_timeout: builder.drop_timeout,
         })
     }
@@ -459,6 +464,7 @@ impl Driver {
                 match syscall!(submit(aiocbp.as_ptr())) {
                     Ok(_) => {
                         key.into_raw();
+                        self.aio += 1;
                         Poll::Pending
                     }
                     Err(e)
@@ -718,19 +724,57 @@ impl Driver {
         }
     }
 
+    /// Take the result of a completed AIO.
     #[cfg(aio)]
-    fn dispatch_aio_event(&mut self, user_data: usize) {
+    fn complete_aio(&mut self, user_data: usize) -> Option<(ErasedKey, io::Result<usize>)> {
         // SAFETY: the key is leaked when the AIO is submitted.
         let key = unsafe { crate::key::BorrowedKey::from_raw(user_data) };
         let op_type = key.borrow().carrier.op_type();
-        if let Some(OpType::Aio(aiocbp)) = op_type {
-            // The event is only reported after the AIO is completed, and the
-            // error is returned here as well, so there's no need to call
-            // `aio_error`.
-            let res = syscall!(libc::aio_return(aiocbp.as_ptr()));
-            // SAFETY: the AIO is completed, and we take back the leaked key.
-            let key = unsafe { ErasedKey::from_raw(user_data) };
+        let Some(OpType::Aio(aiocbp)) = op_type else {
+            return None;
+        };
+        // The event is only reported after the AIO is completed, and the error
+        // is returned here as well, so there's no need to call `aio_error`.
+        let res = syscall!(libc::aio_return(aiocbp.as_ptr()));
+        self.aio -= 1;
+        // SAFETY: the AIO is completed, and we take back the leaked key.
+        Some((unsafe { ErasedKey::from_raw(user_data) }, res))
+    }
+
+    #[cfg(aio)]
+    fn dispatch_aio_event(&mut self, user_data: usize) {
+        if let Some((key, res)) = self.complete_aio(user_data) {
             Entry::new(key, res).notify();
+        }
+    }
+
+    /// Wait for the AIOs in flight. The kernel uses their buffers, and it
+    /// limits the number of AIOs of the process until their results are taken.
+    #[cfg(aio)]
+    fn drain_aio_for_drop(&mut self, deadline: Instant) {
+        self.changes.clear();
+        while self.aio > 0 {
+            while self.has_events() {
+                let ev = self.events[self.next_event];
+                self.next_event += 1;
+                if ev.filter == libc::EVFILT_AIO
+                    && let Some((key, res)) = self.complete_aio(ev.udata as usize)
+                {
+                    key.borrow().apply_result(&res);
+                }
+            }
+            if self.aio == 0 {
+                break;
+            }
+            let timeout = deadline.saturating_duration_since(Instant::now());
+            match self.kevent(Some(timeout)) {
+                Ok(()) if self.has_events() || !timeout.is_zero() => {}
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                _ => {
+                    warn!("leaking in-flight AIOs on driver drop: timed out or failed to wait");
+                    break;
+                }
+            }
         }
     }
 
@@ -834,6 +878,8 @@ impl AsRawFd for Driver {
 impl Drop for Driver {
     fn drop(&mut self) {
         let deadline = Instant::now() + self.drop_timeout;
+        #[cfg(aio)]
+        self.drain_aio_for_drop(deadline);
         self.pool.drain_for_drop(deadline);
     }
 }
