@@ -253,3 +253,73 @@ async fn read_after_flush_error() {
         ]
     );
 }
+
+/// Both halves wait until the peer reads, as the reader has to reply to a ping.
+#[cfg(unix)]
+#[compio_macros::test]
+async fn split_both_wait_for_write() {
+    use std::{
+        io::{Read, Write},
+        time::Duration,
+    };
+
+    use compio_net::UnixStream;
+    use compio_runtime::time::{sleep, timeout};
+    use compio_ws::WebSocketStream;
+    use futures_util::{SinkExt, StreamExt};
+    use tungstenite::protocol::Role;
+
+    const LEN: usize = 4 << 20;
+    const TIMEOUT: Duration = Duration::from_secs(10);
+
+    // The waker of the other half shouldn't be lost whichever waits last.
+    for reader_last in [false, true] {
+        let (mut tx, rx) = std::os::unix::net::UnixStream::pair().unwrap();
+        let stream = UnixStream::from_std(rx).unwrap();
+        let ws = WebSocketStream::from_raw_socket(stream, Role::Client, None)
+            .await
+            .unwrap();
+        let (mut sink, mut stream) = ws.split();
+        let send = compio_runtime::spawn(async move {
+            sink.send(Message::Binary(vec![0; LEN].into()))
+                .await
+                .unwrap();
+            sink
+        });
+        if reader_last {
+            sleep(Duration::from_millis(50)).await;
+            tx.write_all(b"\x89\x00").unwrap();
+        }
+        let read = compio_runtime::spawn(async move {
+            let ping = stream.next().await.unwrap().unwrap();
+            assert_eq!(ping, Message::Ping(vec![].into()));
+            let text = stream.next().await.unwrap().unwrap();
+            assert_eq!(text, Message::Text("a".into()));
+            stream
+        });
+        if !reader_last {
+            // The ping wakes both halves.
+            sleep(Duration::from_millis(50)).await;
+            tx.write_all(b"\x89\x00").unwrap();
+        }
+        sleep(Duration::from_millis(100)).await;
+        assert!(!send.is_finished() && !read.is_finished());
+
+        let mut peer = tx.try_clone().unwrap();
+        let peer = std::thread::spawn(move || {
+            let mut buf = vec![0; 1 << 16];
+            while peer.read(&mut buf).unwrap() > 0 {}
+        });
+        let sink = timeout(TIMEOUT, send)
+            .await
+            .expect("the writer is not woken")
+            .unwrap();
+        tx.write_all(b"\x81\x01a").unwrap();
+        let stream = timeout(TIMEOUT, read)
+            .await
+            .expect("the reader is not woken")
+            .unwrap();
+        drop((sink, stream));
+        peer.join().unwrap();
+    }
+}

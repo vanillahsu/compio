@@ -23,7 +23,8 @@
 use std::{
     io,
     pin::Pin,
-    task::{Context, Poll, ready},
+    sync::Arc,
+    task::{Context, Poll, Wake, Waker, ready},
 };
 
 use compio_buf::IntoInner;
@@ -31,7 +32,7 @@ use compio_driver::AsFd;
 use compio_net::{SocketWithState, TcpStream, UnixStream};
 use compio_runtime::fd::PollFd;
 use compio_tls::{MaybeTlsStream, TlsStream};
-use futures_util::{Sink, SinkExt, Stream, StreamExt, stream::FusedStream};
+use futures_util::{Sink, SinkExt, Stream, StreamExt, stream::FusedStream, task::AtomicWaker};
 use pin_project_lite::pin_project;
 use tungstenite::{
     Error as WsError, Message,
@@ -170,6 +171,40 @@ impl IntoMaybeTlsStream<SocketWithState> for UnixStream {
     }
 }
 
+/// The wakers of the reader and the writer.
+///
+/// The halves of a split stream may wait in different tasks, but the reader
+/// also flushes the replies, and only one waker is kept for each direction of
+/// the underlying stream. Hence always register this one, which wakes both.
+#[derive(Debug, Default)]
+struct Wakers {
+    read: AtomicWaker,
+    write: AtomicWaker,
+}
+
+impl Wakers {
+    fn register_read(self: &Arc<Self>, cx: &Context<'_>) -> Waker {
+        self.read.register(cx.waker());
+        self.clone().into()
+    }
+
+    fn register_write(self: &Arc<Self>, cx: &Context<'_>) -> Waker {
+        self.write.register(cx.waker());
+        self.clone().into()
+    }
+}
+
+impl Wake for Wakers {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.read.wake();
+        self.write.wake();
+    }
+}
+
 pin_project! {
     /// A WebSocket stream that works with compio.
     #[derive(Debug)]
@@ -179,6 +214,7 @@ pin_project! {
         next_item: Option<Option<Result<Message, WsError>>>,
         // The error of flushing the replies, which is returned after the item.
         flush_error: Option<WsError>,
+        wakers: Arc<Wakers>,
     }
 }
 
@@ -246,6 +282,7 @@ impl<S: AsFd + 'static> WebSocketStream<S> {
             inner,
             next_item: None,
             flush_error: None,
+            wakers: Arc::default(),
         }
     }
 
@@ -284,24 +321,31 @@ impl<S: AsFd + 'static> Sink<Message> for WebSocketStream<S> {
     type Error = WsError;
 
     fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), WsError>> {
-        self.project().inner.poll_ready(cx)
+        let this = self.project();
+        let waker = this.wakers.register_write(cx);
+        this.inner.poll_ready(&mut Context::from_waker(&waker))
     }
 
     fn start_send(self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
         self.project().inner.start_send(item)
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        ready!(self.as_mut().project().inner.poll_flush(cx))?;
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        let mut this = self.project();
+        let waker = this.wakers.register_write(cx);
+        let cx = &mut Context::from_waker(&waker);
+        ready!(this.inner.as_mut().poll_flush(cx))?;
         ready!(futures_util::AsyncWrite::poll_flush(
-            Pin::new(self.project().inner.get_mut().get_mut()),
+            Pin::new(this.inner.get_mut().get_mut()),
             cx
         ))?;
         Poll::Ready(Ok(()))
     }
 
     fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.project().inner.poll_close(cx)
+        let this = self.project();
+        let waker = this.wakers.register_write(cx);
+        this.inner.poll_close(&mut Context::from_waker(&waker))
     }
 }
 
@@ -310,6 +354,8 @@ impl<S: AsFd + 'static> Stream for WebSocketStream<S> {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let mut this = self.project();
+        let waker = this.wakers.register_read(cx);
+        let cx = &mut Context::from_waker(&waker);
         loop {
             if let Some(error) = this.flush_error.take() {
                 break Poll::Ready(Some(Err(error)));

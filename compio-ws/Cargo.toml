@@ -34,6 +34,7 @@ socket2 = { workspace = true }
 
 [dev-dependencies]
 compio-macros = { workspace = true }
+compio-runtime = { workspace = true, features = ["time"] }
 
 futures-channel = { workspace = true }
 rustls-pemfile = "2.0"
