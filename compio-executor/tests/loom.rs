@@ -368,3 +368,47 @@ fn test_wake_while_task_completes() {
         drop(exe);
     });
 }
+
+/// Drop the handle in another thread. If `wake` is true, another one wakes the
+/// task at the same time.
+fn remote_cancel(wake: bool) {
+    use std::{cell::Cell, rc::Rc};
+
+    // Without the bound, three threads take minutes.
+    let mut model = loom::model::Builder::new();
+    if wake {
+        model.preemption_bound = Some(3);
+    }
+    model.check(move || {
+        let exe = Executor::new();
+        let waker = Rc::new(Cell::new(None::<Waker>));
+        let saved = waker.clone();
+        let handle = exe.spawn(poll_fn(move |cx| {
+            saved.set(Some(cx.waker().clone()));
+            Poll::<()>::Pending
+        }));
+        exe.tick();
+
+        let waker = waker.take().unwrap();
+        let waking = wake.then(|| thread::spawn(move || waker.wake()));
+        let cancel = thread::spawn(move || drop(handle));
+        exe.tick();
+
+        cancel.join().unwrap();
+        if let Some(waking) = waking {
+            waking.join().unwrap();
+        }
+        exe.tick();
+        assert_eq!(exe.num_alive_tasks(), 0, "the cancellation is lost");
+    });
+}
+
+#[test]
+fn test_remote_cancel_while_running() {
+    remote_cancel(false);
+}
+
+#[test]
+fn test_remote_cancel_and_wake_while_running() {
+    remote_cancel(true);
+}

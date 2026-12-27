@@ -39,7 +39,9 @@ impl<'a> Remote<'a> {
 
         trace!(?state);
 
-        if state.is_scheduled() || state.is_completed() || state.is_cancelled() {
+        // Don't return if the task is only cancelled. Whoever sets SCHEDULED
+        // must queue the task, since `cancel` doesn't if it is already set.
+        if state.is_scheduled() || state.is_completed() || state.is_dropped() {
             return;
         }
 

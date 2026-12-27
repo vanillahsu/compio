@@ -1,13 +1,14 @@
-//! Wakes from other threads.
+//! Wakes and cancellations from other threads.
 
 use std::{
     any::Any,
     cell::Cell,
     future::{Future, poll_fn},
+    pin::pin,
     rc::Rc,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{Receiver, Sender, channel},
     },
     task::{Context, Poll, Wake, Waker},
@@ -239,4 +240,132 @@ fn wake_after_join_waker_panicked() {
     // not a leak for sanitizers if it is reachable.
     static KEEP: Mutex<Option<Box<dyn Any + Send>>> = Mutex::new(None);
     *KEEP.lock().unwrap() = Some(Box::new((waker, handle)));
+}
+
+/// `cancel` runs in another thread, and the task runs before it returns.
+fn remote_cancel(cancel: fn(JoinHandle<()>)) {
+    let (exe, gate, entered, leave) = gated_executor();
+    let (handle, _waker) = spawn_with_waker(&exe, || Poll::Pending);
+
+    while_blocked(
+        &gate,
+        &entered,
+        &leave,
+        move || cancel(handle),
+        || {
+            exe.tick();
+        },
+    );
+    exe.tick();
+    assert_eq!(exe.num_alive_tasks(), 0, "the cancellation is lost");
+}
+
+#[test]
+fn remote_drop_of_handle_while_running() {
+    remote_cancel(drop);
+}
+
+#[test]
+fn remote_cancel_while_running() {
+    remote_cancel(|handle| {
+        let mut cx = Context::from_waker(Waker::noop());
+        let res = pin!(handle.cancel()).poll(&mut cx);
+        assert!(matches!(res, Poll::Ready(None)));
+    });
+}
+
+/// Two threads wake and cancel tasks, while the executor runs and drops them.
+#[test]
+fn stress_remote_wake_and_cancel() {
+    /// Counts the uses after the executor has released it.
+    struct Counter(AtomicUsize);
+
+    impl Wake for Counter {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            // Give the executor time to run or to be dropped now.
+            thread::yield_now();
+            if Arc::strong_count(self) == 1 {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    const ROUNDS: usize = if cfg!(miri) { 10 } else { 5000 };
+
+    type Job = Box<dyn FnOnce() + Send>;
+
+    let (done, finished) = channel();
+    let workers = [(); 2].map(|_| {
+        let (tx, rx) = channel::<Job>();
+        let done = done.clone();
+        let thread = thread::spawn(move || {
+            for job in rx {
+                job();
+                done.send(()).unwrap();
+            }
+        });
+        (tx, thread)
+    });
+    let run = |jobs: [Job; 2]| {
+        for ((tx, _), job) in workers.iter().zip(jobs) {
+            tx.send(job).unwrap();
+        }
+    };
+
+    for round in 0..ROUNDS {
+        let counter = Arc::new(Counter(AtomicUsize::new(0)));
+        let exe = Executor::with_config(ExecutorConfig {
+            waker: Some(counter.clone().into()),
+            ..Default::default()
+        });
+
+        // Drop one handle while another thread wakes the task.
+        let (handle, waker) = spawn_with_waker(&exe, || Poll::Pending);
+        run([
+            Box::new(move || drop(handle)),
+            Box::new(move || waker.wake()),
+        ]);
+        for _ in 0..2 {
+            while finished.try_recv().is_err() {
+                exe.tick();
+                thread::yield_now();
+            }
+        }
+        exe.tick();
+        assert_eq!(exe.num_alive_tasks(), 0, "the cancellation is lost");
+
+        // Drop the executor while two threads wake its tasks.
+        let (pending, pending_waker) = spawn_with_waker(&exe, || Poll::Pending);
+        let (ready, ready_waker) = spawn_with_waker(&exe, || Poll::Ready(()));
+        pending.detach();
+        ready.detach();
+        run([(); 2].map(|_| {
+            let (pending, ready) = (pending_waker.clone(), ready_waker.clone());
+            Box::new(move || {
+                ready.wake();
+                pending.wake();
+            }) as Job
+        }));
+        drop((pending_waker, ready_waker));
+        // Once a task has completed, a thread may still be waking it.
+        while round % 2 == 0 && exe.num_alive_tasks() == 2 {
+            exe.tick();
+            thread::yield_now();
+        }
+        drop(exe);
+        for _ in 0..2 {
+            finished.recv().unwrap();
+        }
+        assert_eq!(counter.0.load(Ordering::Relaxed), 0);
+        assert_eq!(Arc::strong_count(&counter), 1);
+    }
+
+    for (tx, thread) in workers {
+        drop(tx);
+        thread.join().unwrap();
+    }
 }

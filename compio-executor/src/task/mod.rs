@@ -241,8 +241,10 @@ impl Task {
 
         instrument!(compio_log::Level::TRACE,"Task::cancel", id = ?header.id, drop_result);
 
-        self.schedule();
+        // The executor may run the task as soon as it is scheduled, and must
+        // see the flag then.
         header.state.set_cancelled();
+        self.schedule();
         if drop_result {
             self.detach();
         }
