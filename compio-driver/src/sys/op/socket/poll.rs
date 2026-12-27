@@ -219,7 +219,9 @@ impl<T: IoBuf, S: AsSocketState> Send<T, S> {
 impl<T: IoVectoredBuf, S: AsSocketState> SendVectored<T, S> {
     fn send(&mut self, control: &mut SendVectoredControl) -> io::Result<usize> {
         let res = self.call(control);
-        update_full(&self.fd, self.flags, self.buffer.total_len(), &res);
+        // There may be more buffers than one call accepts.
+        let len = control.slices.iter().map(SysSlice::len).sum();
+        update_full(&self.fd, self.flags, len, &res);
         res
     }
 }
@@ -287,7 +289,14 @@ unsafe impl<T: IoVectoredBufMut, S: AsSocketState> OpCode for RecvVectored<T, S>
 
     #[cfg(kqueue)]
     fn sock_nonempty(&mut self, len: usize, readable: usize) -> Option<bool> {
-        recv_nonempty(self.flags, self.buffer.total_capacity(), len, readable)
+        // There may be more buffers than one call accepts, see `limit_slices`.
+        // SAFETY: No byte is accessed or modified.
+        let capacity = unsafe { self.buffer.iter_uninit_slice() }
+            .map(|slice| slice.len())
+            .filter(|len| *len > 0)
+            .take(crate::sys::sys_slice::MAX_IOV)
+            .sum();
+        recv_nonempty(self.flags, capacity, len, readable)
     }
 
     unsafe fn set_result(

@@ -1,7 +1,7 @@
 use std::ops::{Deref, DerefMut};
 
 use super::*;
-use crate::{Decision, OpType, op::VectoredControl};
+use crate::{Decision, OpType, op::VectoredControl, sys::sys_slice::limit_slices};
 
 /// Meta of AIO operations.
 #[cfg(aio)]
@@ -129,7 +129,7 @@ impl AioControl<VectoredControl> {
     }
 
     pub fn init_vec<Fd: AsFd, B: IoVectoredBuf>(&mut self, fd: Fd, buf: &B, offset: u64) {
-        self.base.slices = buf.sys_slices();
+        self.base.slices = limit_slices(buf.sys_slices());
 
         cfg_select! {
             freebsd => {
@@ -150,7 +150,7 @@ impl AioControl<VectoredControl> {
         buf: &mut B,
         offset: u64,
     ) {
-        self.base.slices = buf.sys_slices_mut();
+        self.base.slices = limit_slices(buf.sys_slices_mut());
 
         cfg_select! {
              freebsd => {

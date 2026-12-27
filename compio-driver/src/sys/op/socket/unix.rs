@@ -6,11 +6,27 @@ use rustix::{
     net::{
         AddressFamily, Protocol, RecvAncillaryBuffer, SendAncillaryBuffer, SocketAddrAny,
         SocketType, acceptfrom_with, bind, connect, listen, recv, recvfrom, recvmsg, send, sendmsg,
-        sendmsg_addr, sendto, shutdown, socket_with,
+        sendmsg_addr, sendto, shutdown, socket_with, sockopt::socket_type,
     },
 };
 
-use crate::sys::op::*;
+use crate::sys::{
+    op::*,
+    sys_slice::{MAX_IOV, limit_slices},
+};
+
+/// Limit the buffers of a stream socket. A datagram can't be split, so leave
+/// the error to the kernel.
+fn limit_stream_slices<C>(fd: impl AsFd, slices: C) -> C
+where
+    C: AsRef<[SysSlice]> + IntoIterator<Item = SysSlice> + FromIterator<SysSlice>,
+{
+    if slices.as_ref().len() > MAX_IOV && socket_type(fd) == Ok(SocketType::STREAM) {
+        limit_slices(slices)
+    } else {
+        slices
+    }
+}
 
 impl<S: AsFd> Accept<S> {
     pub(crate) fn call(&mut self) -> io::Result<usize> {
@@ -352,9 +368,9 @@ impl Default for RecvVectoredControl {
     }
 }
 
-impl<T: IoVectoredBufMut, S> RecvVectored<T, S> {
+impl<T: IoVectoredBufMut, S: AsFd> RecvVectored<T, S> {
     pub(crate) fn init_control(&mut self, ctrl: &mut RecvVectoredControl) {
-        ctrl.slices = self.buffer.sys_slices_mut();
+        ctrl.slices = limit_stream_slices(&self.fd, self.buffer.sys_slices_mut());
         ctrl.msg.msg_iov = ctrl.slices.as_mut_ptr() as _;
         ctrl.msg.msg_iovlen = ctrl.slices.len() as _;
     }
@@ -376,9 +392,9 @@ impl Default for SendVectoredControl {
     }
 }
 
-impl<T: IoVectoredBuf, S> SendVectored<T, S> {
+impl<T: IoVectoredBuf, S: AsFd> SendVectored<T, S> {
     pub(crate) fn init_control(&mut self, ctrl: &mut SendVectoredControl) {
-        ctrl.slices = self.buffer.sys_slices();
+        ctrl.slices = limit_stream_slices(&self.fd, self.buffer.sys_slices());
         ctrl.msg.msg_iov = ctrl.slices.as_ptr() as _;
         ctrl.msg.msg_iovlen = ctrl.slices.len() as _;
     }
@@ -415,9 +431,9 @@ impl Default for SendMsgControl {
     }
 }
 
-impl<T: IoVectoredBuf, C: IoBuf, S> SendMsg<T, C, S> {
+impl<T: IoVectoredBuf, C: IoBuf, S: AsFd> SendMsg<T, C, S> {
     pub(crate) fn init_control(&mut self, ctrl: &mut SendMsgControl) {
-        ctrl.slices = self.buffer.sys_slices();
+        ctrl.slices = limit_stream_slices(&self.fd, self.buffer.sys_slices());
         match self.addr.as_ref() {
             Some(addr) => {
                 ctrl.msg.msg_name = addr.as_ptr() as _;
@@ -486,9 +502,9 @@ impl Default for RecvMsgControl {
     }
 }
 
-impl<T: IoVectoredBufMut, C: IoBufMut, S> RecvMsg<T, C, S> {
+impl<T: IoVectoredBufMut, C: IoBufMut, S: AsFd> RecvMsg<T, C, S> {
     pub(crate) fn init_control(&mut self, ctrl: &mut RecvMsgControl) {
-        ctrl.slices = self.buffer.sys_slices_mut();
+        ctrl.slices = limit_stream_slices(&self.header.fd, self.buffer.sys_slices_mut());
         ctrl.msg.msg_name = &raw mut self.header.addr as _;
         ctrl.msg.msg_namelen = self.header.addr.size_of() as _;
         ctrl.msg.msg_iov = ctrl.slices.as_mut_ptr() as _;

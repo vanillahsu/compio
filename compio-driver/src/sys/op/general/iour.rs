@@ -1,12 +1,15 @@
 use io_uring::{opcode, types::Fd};
 
-use crate::{IourOpCode as OpCode, OpEntry, sys::op::*};
+use crate::{
+    IourOpCode as OpCode, OpEntry,
+    sys::{op::*, sys_slice::limit_slices},
+};
 
 unsafe impl<T: IoVectoredBufMut, S: AsFd> OpCode for ReadVectoredAt<T, S> {
     type Control = VectoredControl;
 
     unsafe fn init(&mut self, ctrl: &mut Self::Control) {
-        ctrl.slices = self.buffer.sys_slices_mut();
+        ctrl.slices = limit_slices(self.buffer.sys_slices_mut());
     }
 
     fn create_entry(&mut self, control: &mut Self::Control) -> OpEntry {
@@ -41,7 +44,7 @@ unsafe impl<T: IoVectoredBuf, S: AsFd> OpCode for WriteVectoredAt<T, S> {
     type Control = VectoredControl;
 
     unsafe fn init(&mut self, ctrl: &mut Self::Control) {
-        ctrl.slices = self.buffer.sys_slices();
+        ctrl.slices = limit_slices(self.buffer.sys_slices());
     }
 
     fn create_entry(&mut self, control: &mut Self::Control) -> OpEntry {
@@ -94,7 +97,7 @@ unsafe impl<T: IoVectoredBufMut, S: AsFd> OpCode for ReadVectored<T, S> {
     type Control = VectoredControl;
 
     unsafe fn init(&mut self, ctrl: &mut Self::Control) {
-        ctrl.slices = self.buffer.sys_slices_mut();
+        ctrl.slices = limit_slices(self.buffer.sys_slices_mut());
     }
 
     fn create_entry(&mut self, control: &mut Self::Control) -> OpEntry {
@@ -129,7 +132,7 @@ unsafe impl<T: IoVectoredBuf, S: AsFd> OpCode for WriteVectored<T, S> {
     type Control = VectoredControl;
 
     unsafe fn init(&mut self, ctrl: &mut Self::Control) {
-        ctrl.slices = self.buffer.sys_slices();
+        ctrl.slices = limit_slices(self.buffer.sys_slices());
     }
 
     fn create_entry(&mut self, control: &mut Self::Control) -> OpEntry {

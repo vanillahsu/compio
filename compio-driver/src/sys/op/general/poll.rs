@@ -3,7 +3,10 @@ use rustix::{
     io::{pread, preadv, pwrite, pwritev, read, readv, write, writev},
 };
 
-use crate::{Decision, OpType, PollOpCode as OpCode, sys::op::*};
+use crate::{
+    Decision, OpType, PollOpCode as OpCode,
+    sys::{op::*, sys_slice::limit_slices},
+};
 
 unsafe impl<T: IoBufMut, S: AsFd> OpCode for ReadAt<T, S> {
     type Control = AioControl;
@@ -122,7 +125,7 @@ unsafe impl<T: IoVectoredBufMut, S: AsFd> OpCode for ReadVectored<T, S> {
     type Control = VectoredControl;
 
     unsafe fn init(&mut self, ctrl: &mut Self::Control) {
-        ctrl.slices = self.buffer.sys_slices_mut();
+        ctrl.slices = limit_slices(self.buffer.sys_slices_mut());
     }
 
     #[cfg_attr(not(kqueue), allow(unused_variables))]
@@ -199,7 +202,7 @@ unsafe impl<T: IoVectoredBuf, S: AsFd> OpCode for WriteVectored<T, S> {
     type Control = VectoredControl;
 
     unsafe fn init(&mut self, ctrl: &mut Self::Control) {
-        ctrl.slices = self.buffer.sys_slices();
+        ctrl.slices = limit_slices(self.buffer.sys_slices());
     }
 
     fn pre_submit(&mut self, control: &mut Self::Control) -> io::Result<Decision> {

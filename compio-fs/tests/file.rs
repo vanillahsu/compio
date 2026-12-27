@@ -1,7 +1,7 @@
 use std::io::prelude::*;
 
 use compio_fs::{File, OpenOptions};
-use compio_io::{AsyncReadAtExt, AsyncReadExt, AsyncWriteAt, AsyncWriteAtExt};
+use compio_io::{AsyncReadAt, AsyncReadAtExt, AsyncReadExt, AsyncWriteAt, AsyncWriteAtExt};
 use futures_util::StreamExt;
 use tempfile::NamedTempFile;
 
@@ -310,4 +310,37 @@ async fn metadata_of_empty_path() {
             std::io::ErrorKind::NotFound
         );
     }
+}
+
+/// The kernel limits the number of buffers. A call with more should be a short
+/// transfer.
+#[compio_macros::test]
+async fn too_many_buffers_at() {
+    let tempfile = tempfile();
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(tempfile.path())
+        .await
+        .unwrap();
+    for count in [1024usize, 1025, 3000] {
+        let bufs: Vec<_> = (0..count as u32).map(|i| i.to_ne_bytes()).collect();
+        let data = bufs.concat();
+        let (len, bufs) = file.write_vectored_at(bufs, 0).await.unwrap();
+        assert!(len > 0 && len <= data.len());
+        file.write_vectored_all_at(bufs, 0).await.unwrap();
+        assert!(std::fs::read(tempfile.path()).unwrap() == data);
+
+        let bufs: Vec<_> = (0..3000).map(|_| Vec::with_capacity(4)).collect();
+        let (len, bufs) = file.read_vectored_at(bufs, 0).await.unwrap();
+        assert!(len > 0 && len <= data.len());
+        assert!(bufs.concat() == data[..len]);
+    }
+
+    // It's not the end of the file, although the buffers at first are empty.
+    let mut bufs = vec![vec![]; 3000];
+    bufs[2999].reserve_exact(4);
+    let (len, bufs) = file.read_vectored_at(bufs, 4).await.unwrap();
+    assert_eq!(len, 4);
+    assert_eq!(bufs[2999], 1u32.to_ne_bytes());
 }

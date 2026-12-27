@@ -143,6 +143,28 @@ pub(crate) trait IoVectoredBufMutExt: IoVectoredBufMut {
 
 impl<T: IoVectoredBufMut + ?Sized> IoVectoredBufMutExt for T {}
 
+/// The maximum number of buffers in one call.
+#[cfg(unix)]
+pub(crate) const MAX_IOV: usize = 1024;
+
+/// Drop the buffers after the first [`MAX_IOV`] ones, for a short transfer
+/// instead of an error. The empty ones are not counted, because transferring
+/// nothing means the end of the file.
+#[cfg(unix)]
+pub(crate) fn limit_slices<C>(slices: C) -> C
+where
+    C: AsRef<[SysSlice]> + IntoIterator<Item = SysSlice> + FromIterator<SysSlice>,
+{
+    if slices.as_ref().len() <= MAX_IOV {
+        return slices;
+    }
+    slices
+        .into_iter()
+        .filter(|slice| slice.len() > 0)
+        .take(MAX_IOV)
+        .collect()
+}
+
 pub fn io_slice(slices: &[SysSlice]) -> &[IoSlice<'_>] {
     // SAFETY: SysSlice is defined exactly the same as IoSlice
     unsafe { slice::from_raw_parts(slices.as_ptr().cast(), slices.len()) }
