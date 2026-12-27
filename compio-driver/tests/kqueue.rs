@@ -1152,3 +1152,143 @@ fn run_or_ready<T: OpCode + 'static>(driver: &mut Proactor, op: T) -> io::Result
         Err(key) => wait(driver, key),
     }
 }
+
+/// The events which are not dispatched yet should be ignored if the fd is
+/// closed and reused.
+#[test]
+fn stale_event_of_reused_fd() {
+    let mut driver = Proactor::new().unwrap();
+    // More than the events dispatched in one poll.
+    let mut ops: Vec<_> = (0..60)
+        .map(|_| {
+            let (a, b) = UnixStream::pair().unwrap();
+            let fd = SharedFd::new(OwnedFd::from(a));
+            let key = submit(&mut driver, PollOnce::new(fd.clone(), Interest::Writable));
+            (fd, b, key)
+        })
+        .collect();
+    let (mut full, _peer) = UnixStream::pair().unwrap();
+    full.set_nonblocking(true).unwrap();
+    for len in [4096, 1] {
+        while full.write(&vec![0; len]).is_ok() {}
+    }
+    driver.poll(Some(TIMEOUT)).unwrap();
+
+    let (fd, _b, key) = ops.pop().unwrap();
+    assert!(driver.cancel(key).is_none());
+    // Release the cancelled op. Some events are still not dispatched.
+    driver.poll(Some(Duration::ZERO)).unwrap();
+    let raw = fd.as_raw_fd();
+    drop(fd.try_unwrap().ok().unwrap());
+    // SAFETY: the new fd is owned.
+    let new = unsafe { OwnedFd::from_raw_fd(libc::fcntl(full.as_raw_fd(), libc::F_DUPFD, raw)) };
+    if new.as_raw_fd() != raw {
+        // The fd is taken by another test.
+        return;
+    }
+
+    let mut key = submit(
+        &mut driver,
+        PollOnce::new(SharedFd::new(new), Interest::Writable),
+    );
+    for _ in 0..8 {
+        driver.poll(Some(Duration::from_millis(20))).ok();
+        key = match driver.pop(key) {
+            PushEntry::Pending(key) => key,
+            PushEntry::Ready(_) => panic!("a full socket is reported as writable"),
+        };
+    }
+}
+
+/// The socket is registered only once, so the event which is not dispatched yet
+/// is the only one, and should not be ignored.
+#[test]
+fn undispatched_event_after_cancelled() {
+    const COUNT: usize = 60;
+
+    let mut driver = Proactor::new().unwrap();
+    let mut sockets: Vec<_> = (0..COUNT).map(|_| pair_with_id()).collect();
+    let keys: Vec<_> = sockets
+        .iter()
+        .map(|(fd, _)| submit(&mut driver, recv(fd, 16)))
+        .collect();
+    driver.poll(Some(Duration::ZERO)).ok();
+    for (_, peer) in &mut sockets {
+        peer.write_all(&[1; 8]).unwrap();
+    }
+    // Only some of the events are dispatched.
+    driver.poll(Some(TIMEOUT)).unwrap();
+    let mut undispatched = vec![];
+    for (key, (fd, _peer)) in keys.into_iter().zip(&sockets) {
+        match driver.pop(key) {
+            PushEntry::Ready(BufResult(res, _)) => assert_eq!(res.unwrap(), 8),
+            PushEntry::Pending(key) => {
+                // The data may still be received by the cancelled op.
+                assert!(driver.cancel(key).is_none());
+                undispatched.push(fd);
+            }
+        }
+    }
+    assert!(!undispatched.is_empty());
+    for fd in undispatched {
+        // Wait for the event instead of receiving immediately.
+        fd.drained.set(true);
+        assert_eq!(run(&mut driver, recv(fd, 16)).unwrap(), 8);
+    }
+}
+
+/// An op should complete even if it is always submitted again before its event
+/// is dispatched, because other fds are ready as well.
+#[test]
+fn resubmitted_among_ready_fds() {
+    fn check(id: bool, wait: fn(&SharedFd<Socket>) -> PollOnce<SharedFd<Socket>>) {
+        let mut driver = Proactor::new().unwrap();
+        // More than the events dispatched in one poll.
+        let busy: Vec<_> = (0..40).map(|_| pair()).collect();
+        let writable = |fd: &SharedFd<Socket>| PollOnce::new(fd.clone(), Interest::Writable);
+        let mut keys: Vec<_> = busy
+            .iter()
+            .map(|(fd, _)| submit(&mut driver, writable(fd)))
+            .collect();
+
+        let (fd, mut peer) = if id { pair_with_id() } else { pair() };
+        peer.write_all(&[1; 8]).unwrap();
+        fd.drained.set(true);
+        for i in 0..100 {
+            // Take turns to test both kinds of ops.
+            let received = if i % 2 == 0 {
+                let key = submit(&mut driver, wait(&fd));
+                driver.poll(Some(TIMEOUT)).unwrap();
+                complete_or_cancel(&mut driver, key)
+            } else {
+                fd.drained.set(true);
+                let key = submit(&mut driver, recv(&fd, 16));
+                driver.poll(Some(TIMEOUT)).unwrap();
+                complete_or_cancel(&mut driver, key)
+            };
+            if received {
+                return;
+            }
+            keys = keys
+                .into_iter()
+                .zip(&busy)
+                .map(|(key, (fd, _))| match driver.pop(key) {
+                    PushEntry::Pending(key) => key,
+                    PushEntry::Ready(_) => submit(&mut driver, writable(fd)),
+                })
+                .collect();
+        }
+        panic!("the op never completes");
+    }
+
+    fn complete_or_cancel<T: OpCode + 'static>(driver: &mut Proactor, key: Key<T>) -> bool {
+        match driver.pop(key) {
+            PushEntry::Ready(_) => true,
+            PushEntry::Pending(key) => driver.cancel(key).is_some(),
+        }
+    }
+
+    for id in [false, true] {
+        check(id, |fd| PollOnce::new(fd.clone(), Interest::Readable));
+    }
+}

@@ -15,11 +15,17 @@ use crate::{
 
 const NOTIFY_IDENT: libc::uintptr_t = 0;
 
-/// `udata` of `EV_ADD` changes. The kernel reports it back with the errors, so
-/// that a failed registration can be told from a failed deletion.
+/// The bits of `udata` which tell the kind of the change. The kernel reports
+/// `udata` back with the errors, so that a failed registration can be told from
+/// a failed deletion.
+const TAG_MASK: usize = 0b11;
+/// The tag of `EV_ADD` changes. The other bits are the sequence number of the
+/// registration, see [`WaitQueue::seq`].
 const TAG_ADD: usize = 1;
-/// `udata` of `EV_DELETE` changes.
+/// The tag of `EV_DELETE` changes.
 const TAG_DELETE: usize = 2;
+/// The step of the sequence numbers, which leaves the bits for the tag.
+const SEQ_STEP: usize = TAG_MASK + 1;
 
 /// The number of pending changes to look at when a registration is deleted.
 const MAX_DISARM_LOOKBACK: usize = 4;
@@ -61,10 +67,30 @@ fn filter_of(interest: Interest) -> i16 {
     }
 }
 
+/// Whether the fd is ready now.
+fn is_ready(fd: RawFd, interest: Interest) -> bool {
+    let events = match interest {
+        Interest::Readable => libc::POLLIN,
+        Interest::Writable => libc::POLLOUT,
+    };
+    let mut pollfd = libc::pollfd {
+        fd,
+        events,
+        revents: 0,
+    };
+    // SAFETY: There is only one valid `pollfd`.
+    let res = unsafe { libc::poll(&mut pollfd, 1, 0) };
+    res > 0 && pollfd.revents & (events | libc::POLLERR | libc::POLLHUP) != 0
+}
+
 /// Ops waiting for the same fd and interest, with an inline slot for the first
 /// one. The tail is boxed to keep [`FdSlot`] small, as it is rarely used.
 #[derive(Debug, Default)]
 struct WaitQueue {
+    /// Changed on every registration. Some events are not dispatched
+    /// immediately, and those with another number were reported before the last
+    /// registration, maybe for another file with the same fd.
+    seq: usize,
     registration: Registration,
     head: Option<ErasedKey>,
     #[allow(clippy::box_collection)]
@@ -257,7 +283,8 @@ impl Driver {
             interest,
             owner,
         } = arg;
-        let registration = &mut self.slots[fd as usize].queue(interest).registration;
+        let queue = self.slots[fd as usize].queue(interest);
+        let registration = &mut queue.registration;
         // The kernel doesn't change the mode of an existing registration.
         let edge = match *registration {
             Registration::Edge {
@@ -275,12 +302,14 @@ impl Driver {
             *registration = Registration::Oneshot;
             libc::EV_ONESHOT
         };
+        queue.seq = queue.seq.wrapping_add(SEQ_STEP);
+        let udata = queue.seq | TAG_ADD;
         self.changes.push(make_kevent(
             fd as libc::uintptr_t,
             filter_of(interest),
             libc::EV_ADD | mode,
             0,
-            TAG_ADD as _,
+            udata as _,
         ));
     }
 
@@ -544,7 +573,7 @@ impl Driver {
     /// Handle a change rejected by the kernel. Returns true if it is ignored.
     fn handle_change_error(&mut self, ev: &libc::kevent) -> bool {
         // The fd may be closed, or the event may be delivered already.
-        if ev.udata as usize != TAG_ADD {
+        if ev.udata as usize & TAG_MASK != TAG_ADD {
             return true;
         }
         let fd = ev.ident as RawFd;
@@ -600,13 +629,32 @@ impl Driver {
             return;
         };
         let queue = slot.queue(interest);
+        let stale = ev.is_some_and(|ev| ev.udata as usize != queue.seq | TAG_ADD);
+        // The event tells nothing about the current file if it is stale.
+        let ev = ev.filter(|_| !stale);
         let mut unused = false;
-        match &mut queue.registration {
-            // Nobody has read the data since the last event if it is false.
-            Registration::Edge { fresh, .. } => unused = !std::mem::replace(fresh, false),
-            // The registration is gone with the event.
-            registration => *registration = Registration::None,
+        if stale {
+            // The kernel will report the new registration if the fd is ready,
+            // but that event may be stale again before it is dispatched if the
+            // ops are submitted often. Ask the kernel now, or they may wait
+            // forever.
+            if queue.is_empty() || !is_ready(fd, interest) {
+                return;
+            }
+            // Other registrations are kept, and will be reported later.
+            if queue.registration == Registration::Oneshot {
+                queue.registration = Registration::None;
+                self.disarm(fd, interest);
+            }
+        } else {
+            match &mut queue.registration {
+                // Nobody has read the data since the last event if it is false.
+                Registration::Edge { fresh, .. } => unused = !std::mem::replace(fresh, false),
+                // The registration is gone with the event.
+                registration => *registration = Registration::None,
+            }
         }
+        let queue = self.slots[fd as usize].queue(interest);
         let Some(key) = queue.pop() else {
             if unused {
                 // Don't be woken up by it again.
