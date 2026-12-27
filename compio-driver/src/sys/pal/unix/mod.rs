@@ -47,6 +47,10 @@ pub trait AsSocketState: AsFd {
     /// the id to find out that the fd is closed and reused. The id must never
     /// be used by another socket, even after this one is closed, or the
     /// operations may wait forever.
+    ///
+    /// Only stream sockets should have an id. A short receive proves that a
+    /// stream is empty, but there may be an empty datagram or an error behind a
+    /// datagram, and the driver would wait for an event which has been reported.
     fn socket_id(&self) -> u64 {
         0
     }

@@ -118,7 +118,7 @@ pub(super) struct SocketState {
 }
 
 impl SocketState {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(_is_stream: bool) -> Self {
         SocketState::default()
     }
 }

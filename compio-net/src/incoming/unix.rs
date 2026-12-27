@@ -46,7 +46,7 @@ impl Stream for Incoming<'_> {
                     } else {
                         unsafe { Socket2::from_raw_fd(res? as _) }
                     };
-                    return Poll::Ready(Some(Socket::from_socket2(socket)));
+                    return Poll::Ready(Some(this.listener.accepted_socket(socket)));
                 } else {
                     this.op = None;
                 }

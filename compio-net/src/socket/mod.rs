@@ -88,10 +88,17 @@ pub struct SocketWithState {
 
 impl SocketWithState {
     fn new(inner: Socket2) -> Self {
-        Self {
-            inner,
-            state: SocketState::new(),
-        }
+        // It is only used with kqueue.
+        let is_stream = cfg!(any(
+            target_vendor = "apple",
+            target_os = "freebsd",
+            target_os = "dragonfly"
+        )) && matches!(inner.r#type(), Ok(Type::STREAM));
+        Self::with_state(inner, SocketState::new(is_stream))
+    }
+
+    fn with_state(inner: Socket2, state: SocketState) -> Self {
+        Self { inner, state }
     }
 
     fn into_inner(self) -> Socket2 {
@@ -131,6 +138,23 @@ impl Socket {
         })
     }
 
+    /// Same as [`Socket::from_socket2`], if the type of the socket is known.
+    fn with_type(socket: Socket2, ty: Type) -> io::Result<Self> {
+        let state = SocketState::new(ty == Type::STREAM);
+        Ok(Self {
+            socket: Attacher::new(SocketWithState::with_state(socket, state))?,
+        })
+    }
+
+    /// Create a [`Socket`] from the one accepted by `self`.
+    #[cfg(unix)]
+    pub(crate) fn accepted_socket(&self, socket: Socket2) -> io::Result<Self> {
+        let state = self.socket.state.accepted();
+        Ok(Self {
+            socket: Attacher::new(SocketWithState::with_state(socket, state))?,
+        })
+    }
+
     pub fn peer_addr(&self) -> io::Result<SockAddr> {
         self.socket.peer_addr()
     }
@@ -149,7 +173,7 @@ impl Socket {
 
     #[cfg(windows)]
     pub async fn new(domain: Domain, ty: Type, protocol: Option<Protocol>) -> io::Result<Self> {
-        Self::from_socket2(Socket2::new(domain, ty, protocol)?)
+        Self::with_type(Socket2::new(domain, ty, protocol)?, ty)
     }
 
     #[cfg(unix)]
@@ -161,7 +185,7 @@ impl Socket {
         );
         let (_, op) = buf_try!(@try compio_runtime::submit(op).await);
 
-        Self::from_socket2(op.into_inner())
+        Self::with_type(op.into_inner(), ty)
     }
 
     pub async fn bind(&self, addr: &SockAddr) -> io::Result<()> {
@@ -213,7 +237,7 @@ impl Socket {
         res?;
         extra.update_socket_state(&*self.socket);
         let (accept_sock, addr) = op.into_inner();
-        let accept_sock = Self::from_socket2(accept_sock)?;
+        let accept_sock = self.accepted_socket(accept_sock)?;
         Ok((accept_sock, addr))
     }
 

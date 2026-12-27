@@ -211,3 +211,71 @@ async fn recv_msg_flags_truncated_datagram() {
     assert_eq!(addr, active_addr);
     assert!(flags.contains(ReturnFlags::TRUNC));
 }
+
+/// The next receive should not wait forever if there is an empty datagram or an
+/// error behind the received one.
+#[cfg(unix)]
+async fn recv_behind_datagram(error: bool) {
+    use std::time::Duration;
+
+    use compio_runtime::{
+        spawn,
+        time::{sleep, timeout},
+    };
+
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket.connect(peer.local_addr().unwrap()).await.unwrap();
+    peer.connect(socket.local_addr().unwrap()).unwrap();
+
+    let receiver = socket.clone();
+    let task = spawn(async move {
+        let first = receiver.recv(Vec::with_capacity(16)).await.0;
+        let second = timeout(
+            Duration::from_secs(5),
+            receiver.recv(Vec::with_capacity(16)),
+        )
+        .await
+        .expect("the second receive never completes")
+        .0;
+        (first, second)
+    });
+    // Let the task wait.
+    sleep(Duration::from_millis(20)).await;
+
+    peer.send(&[1; 5]).unwrap();
+    if error {
+        drop(peer);
+        socket.send([1]).await.0.unwrap();
+    } else {
+        peer.send(&[]).unwrap();
+    }
+    // Both of them should be there before the task runs.
+    std::thread::sleep(Duration::from_millis(50));
+
+    let (first, second) = task.await.unwrap();
+    // Linux reports the error first.
+    if !(cfg!(target_os = "linux") && error) {
+        assert_eq!(first.unwrap(), 5);
+        if error {
+            assert_eq!(
+                second.unwrap_err().kind(),
+                std::io::ErrorKind::ConnectionRefused
+            );
+        } else {
+            assert_eq!(second.unwrap(), 0);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[compio_macros::test]
+async fn recv_empty_datagram_behind() {
+    recv_behind_datagram(false).await
+}
+
+#[cfg(unix)]
+#[compio_macros::test]
+async fn recv_error_behind() {
+    recv_behind_datagram(true).await
+}

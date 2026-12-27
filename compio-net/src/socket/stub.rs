@@ -6,7 +6,11 @@ use super::SocketWithState;
 pub(super) struct SocketState;
 
 impl SocketState {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(_is_stream: bool) -> Self {
+        SocketState
+    }
+
+    pub(super) fn accepted(&self) -> Self {
         SocketState
     }
 }

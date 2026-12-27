@@ -16,7 +16,7 @@ const UNSET: u8 = 0;
 const EMPTY: u8 = 1;
 const NON_EMPTY: u8 = 2;
 
-/// A unique id for the sockets, which is never reused. 0 means no id.
+/// A unique id for the stream sockets, which is never reused. 0 means no id.
 #[cfg(any(
     target_vendor = "apple",
     target_os = "freebsd",
@@ -40,14 +40,17 @@ pub(super) struct SocketState {
     id: u64,
 }
 
-impl Default for SocketState {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl SocketState {
-    pub(super) fn new() -> Self {
+    /// Only stream sockets have an id, see [`AsSocketState::socket_id`].
+    #[cfg_attr(
+        not(any(
+            target_vendor = "apple",
+            target_os = "freebsd",
+            target_os = "dragonfly"
+        )),
+        allow(unused_variables)
+    )]
+    pub(super) fn new(is_stream: bool) -> Self {
         Self {
             state: AtomicU8::new(0),
             #[cfg(any(
@@ -55,8 +58,25 @@ impl SocketState {
                 target_os = "freebsd",
                 target_os = "dragonfly"
             ))]
-            id: next_id(),
+            id: if is_stream { next_id() } else { 0 },
         }
+    }
+
+    /// The state of a socket accepted by this one, which has the same type.
+    pub(super) fn accepted(&self) -> Self {
+        #[cfg(any(
+            target_vendor = "apple",
+            target_os = "freebsd",
+            target_os = "dragonfly"
+        ))]
+        let is_stream = self.id != 0;
+        #[cfg(not(any(
+            target_vendor = "apple",
+            target_os = "freebsd",
+            target_os = "dragonfly"
+        )))]
+        let is_stream = true;
+        Self::new(is_stream)
     }
 
     fn get_bit(&self, offset: usize) -> Option<bool> {
