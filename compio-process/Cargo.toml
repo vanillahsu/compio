@@ -29,6 +29,9 @@ futures-util = { workspace = true }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs"] }
+
 [target.'cfg(any(target_vendor = "apple", target_os = "freebsd", target_os = "dragonfly"))'.dependencies]
 rustix = { workspace = true, features = ["event", "process"] }
 

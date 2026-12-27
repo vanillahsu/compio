@@ -153,3 +153,83 @@ mod kqueue {
         }
     }
 }
+
+#[cfg(unix)]
+mod stdin {
+    use std::{
+        process::Stdio,
+        time::{Duration, Instant},
+    };
+
+    use compio_buf::BufResult;
+    use compio_io::{AsyncReadExt, AsyncWriteExt};
+    use compio_process::Command;
+    use compio_runtime::{
+        spawn,
+        time::{sleep, timeout},
+    };
+
+    /// Neither side could finish if a write blocks the runtime.
+    #[compio_macros::test]
+    async fn write_and_read() {
+        const LEN: usize = 1 << 20;
+
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .unwrap()
+            .stdout(Stdio::piped())
+            .unwrap()
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let writer = spawn(async move { stdin.write_all(vec![1u8; LEN]).await.0 });
+        let BufResult(res, data) = timeout(Duration::from_secs(5), stdout.read_to_end(Vec::new()))
+            .await
+            .expect("the runtime is blocked");
+        res.unwrap();
+        assert_eq!(data.len(), LEN);
+        writer.await.unwrap().unwrap();
+        assert!(child.wait().await.unwrap().success());
+    }
+
+    /// Other tasks should run while the child doesn't read.
+    #[compio_macros::test]
+    async fn slow_child() {
+        let mut child = Command::new("sh")
+            .args(["-c", "sleep 2; cat >/dev/null"])
+            .stdin(Stdio::piped())
+            .unwrap()
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let writer = spawn(async move { stdin.write_all(vec![1u8; 1 << 20]).await.0 });
+        let start = Instant::now();
+        sleep(Duration::from_millis(20)).await;
+        assert!(start.elapsed() < Duration::from_secs(1));
+        writer.await.unwrap().unwrap();
+        assert!(child.wait().await.unwrap().success());
+    }
+
+    /// The pipe should be blocking if it becomes the stdout of another child.
+    #[compio_macros::test]
+    async fn into_stdio_is_blocking() {
+        use compio_driver::AsFd;
+        use rustix::fs::{OFlags, fcntl_getfl};
+
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .unwrap()
+            .stdout(Stdio::null())
+            .unwrap()
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        // It shares the flags.
+        let other = stdin.as_fd().try_clone_to_owned().unwrap();
+        let stdio = Stdio::try_from(stdin).ok().unwrap();
+        assert!(!fcntl_getfl(&other).unwrap().contains(OFlags::NONBLOCK));
+        drop((stdio, other));
+        assert!(child.wait().await.unwrap().success());
+    }
+}

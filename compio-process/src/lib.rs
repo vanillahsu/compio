@@ -48,7 +48,11 @@ use compio_buf::{BufResult, IntoInner};
 use compio_driver::{AsFd, AsRawFd, BorrowedFd, RawFd, SharedFd, ToSharedFd};
 use compio_io::AsyncReadExt;
 use compio_runtime::Attacher;
+#[cfg(unix)]
+use compio_runtime::Runtime;
 use futures_util::future::Either;
+#[cfg(unix)]
+use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 
 /// A process builder, providing fine-grained control
 /// over how a new process should be spawned.
@@ -499,12 +503,29 @@ impl ToSharedFd<process::ChildStderr> for ChildStderr {
     }
 }
 
+#[cfg(unix)]
+fn set_nonblocking(fd: &impl AsFd, nonblocking: bool) -> io::Result<()> {
+    let current = fcntl_getfl(fd)?;
+    let mut flags = current;
+    flags.set(OFlags::NONBLOCK, nonblocking);
+    if flags != current {
+        fcntl_setfl(fd, flags)?;
+    }
+    Ok(())
+}
+
 /// A handle to a child process's standard input (stdin). See
 /// [`std::process::ChildStdin`].
 pub struct ChildStdin(Attacher<process::ChildStdin>);
 
 impl ChildStdin {
     fn new(stdin: process::ChildStdin) -> io::Result<Self> {
+        // The pipe may have less space than the data, and a blocking write
+        // would block the runtime until the child reads all of them.
+        #[cfg(unix)]
+        if Runtime::with_current(|r| r.driver_type().is_polling()) {
+            set_nonblocking(&stdin, true)?;
+        }
         Attacher::new(stdin).map(Self)
     }
 }
@@ -517,7 +538,13 @@ impl TryFrom<ChildStdin> for process::Stdio {
             .0
             .into_inner()
             .try_unwrap()
-            .map(Self::from)
+            .map(|stdin| {
+                // It will be used by another child, which may not expect a
+                // non-blocking one.
+                #[cfg(unix)]
+                set_nonblocking(&stdin, false).ok();
+                Self::from(stdin)
+            })
             .map_err(|fd| ChildStdin(unsafe { Attacher::from_shared_fd_unchecked(fd) }))
     }
 }

@@ -134,8 +134,8 @@ unsafe impl<T: IoVectoredBufMut, S: AsFd> OpCode for ReadVectored<T, S> {
 
 /// Try to write `len` bytes immediately, which usually succeeds.
 ///
-/// It always waits first if the fd is blocking, such as the stdin of a child
-/// process. So does a large write, because it is likely to fill the pipe, and
+/// It always waits first if the fd is blocking, such as an inherited stdout.
+/// So does a large write, because it is likely to fill the pipe, and
 /// the writer would fail once each time before waiting for the reader.
 fn decide_write(
     fd: BorrowedFd<'_>,
