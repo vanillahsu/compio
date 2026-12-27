@@ -101,7 +101,9 @@ pub(crate) struct Socket {
     inner: UdpSocket,
     max_gro_segments: usize,
     max_gso_segments: usize,
+    only_v6: bool,
     may_fragment: bool,
+    may_fragment_mapped: bool,
     has_gso_error: AtomicBool,
     #[cfg(freebsd)]
     encode_src_ip_v4: bool,
@@ -148,11 +150,13 @@ impl Socket {
         // option (matches quinn-udp). `set_socket_option!` returns true
         // on success, so invert.
         #[allow(unused_mut)]
-        let mut may_fragment = false;
+        let mut may_fragment_v4 = false;
+        #[allow(unused_mut)]
+        let mut may_fragment_v6 = false;
         if is_ipv4 {
             #[cfg(linux_all)]
             {
-                may_fragment |= !set_socket_option!(
+                may_fragment_v4 |= !set_socket_option!(
                     socket,
                     libc::IPPROTO_IP,
                     libc::IP_MTU_DISCOVER,
@@ -161,19 +165,19 @@ impl Socket {
             }
             #[cfg(any(aix, freebsd, apple))]
             {
-                may_fragment |=
+                may_fragment_v4 |=
                     !set_socket_option!(socket, libc::IPPROTO_IP, libc::IP_DONTFRAG, &1);
             }
             #[cfg(windows)]
             {
-                may_fragment |=
+                may_fragment_v4 |=
                     !set_socket_option!(socket, WinSock::IPPROTO_IP, WinSock::IP_DONTFRAGMENT, &1);
             }
         }
         if is_ipv6 {
             #[cfg(linux_all)]
             {
-                may_fragment |= !set_socket_option!(
+                may_fragment_v6 |= !set_socket_option!(
                     socket,
                     libc::IPPROTO_IPV6,
                     libc::IPV6_MTU_DISCOVER,
@@ -182,12 +186,12 @@ impl Socket {
             }
             #[cfg(unix)]
             {
-                may_fragment |=
+                may_fragment_v6 |=
                     !set_socket_option!(socket, libc::IPPROTO_IPV6, libc::IPV6_DONTFRAG, &1);
             }
             #[cfg(windows)]
             {
-                may_fragment |=
+                may_fragment_v6 |=
                     !set_socket_option!(socket, WinSock::IPPROTO_IPV6, WinSock::IPV6_DONTFRAG, &1);
             }
         }
@@ -213,7 +217,13 @@ impl Socket {
             inner: socket,
             max_gro_segments,
             max_gso_segments,
-            may_fragment,
+            only_v6,
+            may_fragment: if is_ipv6 {
+                may_fragment_v6
+            } else {
+                may_fragment_v4
+            },
+            may_fragment_mapped: is_ipv6 && may_fragment_v4,
             has_gso_error: AtomicBool::new(false),
             #[cfg(freebsd)]
             encode_src_ip_v4,
@@ -225,9 +235,30 @@ impl Socket {
         self.inner.local_addr()
     }
 
+    /// Whether the socket can only reach IPv6 addresses.
+    #[inline]
+    pub fn only_v6(&self) -> bool {
+        self.only_v6
+    }
+
+    /// Whether datagrams to addresses of the socket's own family may get
+    /// fragmented. See [`Socket::may_fragment_to`] for dual-stack sockets.
     #[inline]
     pub fn may_fragment(&self) -> bool {
         self.may_fragment
+    }
+
+    /// Whether datagrams to `destination` may get fragmented.
+    ///
+    /// IPv6 sockets refuse `IP_DONTFRAG` on FreeBSD and macOS, and FreeBSD
+    /// doesn't apply `IPV6_DONTFRAG` to IPv4-mapped destinations.
+    #[inline]
+    pub fn may_fragment_to(&self, destination: SocketAddr) -> bool {
+        if destination.is_ipv6() && destination.ip().to_canonical().is_ipv4() {
+            self.may_fragment_mapped
+        } else {
+            self.may_fragment
+        }
     }
 
     #[inline]
@@ -483,7 +514,9 @@ impl Clone for Socket {
     fn clone(&self) -> Self {
         Self {
             inner: self.inner.clone(),
+            only_v6: self.only_v6,
             may_fragment: self.may_fragment,
+            may_fragment_mapped: self.may_fragment_mapped,
             max_gro_segments: self.max_gro_segments,
             max_gso_segments: self.max_gso_segments,
             has_gso_error: AtomicBool::new(self.has_gso_error.load(Ordering::Relaxed)),

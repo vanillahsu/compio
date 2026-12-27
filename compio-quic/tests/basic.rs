@@ -1,13 +1,18 @@
 use std::{
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use compio_io::AsyncWriteExt;
 use compio_net::UdpSocket;
-use compio_quic::{ClientBuilder, ConnectionError, Endpoint, TransportConfig};
+use compio_quic::{
+    ClientBuilder, ConnectError, Connection, ConnectionError, Endpoint, EndpointConfig,
+    TransportConfig,
+};
+use compio_runtime::time::{sleep, timeout};
 use futures_util::join;
+use socket2::{Domain, Protocol, Socket, Type};
 
 mod common;
 use common::{config_pair, subscribe};
@@ -418,4 +423,105 @@ async fn empty_udp_packet_does_not_panic() {
     drop(client_conn);
     client.shutdown().await.unwrap();
     server.shutdown().await.unwrap();
+}
+
+#[compio_macros::test]
+async fn connect_ipv4_with_only_v6() {
+    let _guard = subscribe();
+
+    let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+    socket.set_only_v6(true).unwrap();
+    socket
+        .bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)).into())
+        .unwrap();
+    let endpoint = Endpoint::new(
+        UdpSocket::from_std(socket.into()).unwrap(),
+        EndpointConfig::default(),
+        None,
+        Some(ClientBuilder::new_with_no_server_verification().build()),
+    )
+    .unwrap();
+
+    for ip in [
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()),
+    ] {
+        let addr = SocketAddr::new(ip, 1);
+        match endpoint.connect(addr, "localhost", None) {
+            Err(ConnectError::InvalidRemoteAddress(remote)) => assert_eq!(remote, addr),
+            res => panic!("unexpected result: {res:?}"),
+        }
+    }
+    let ipv6 = (Ipv6Addr::LOCALHOST, 1).into();
+    drop(endpoint.connect(ipv6, "localhost", None).unwrap());
+
+    endpoint.shutdown().await.unwrap();
+}
+
+/// Connects from `[::]:0` to `server_ip`, sends until `done` and returns the
+/// MTU.
+async fn dual_stack_mtu(server_ip: IpAddr, done: impl Fn(&Connection) -> bool) -> u16 {
+    let (server_config, client_config) = config_pair(None);
+    let server = Endpoint::server((server_ip, 0), server_config)
+        .await
+        .unwrap();
+    let client = Endpoint::client("[::]:0").await.unwrap();
+
+    let (server_conn, client_conn) = timeout(Duration::from_secs(10), async {
+        let (server_conn, client_conn) = join!(
+            async { server.wait_incoming().await.unwrap().await.unwrap() },
+            async {
+                client
+                    .connect(
+                        server.local_addr().unwrap(),
+                        "localhost",
+                        Some(client_config),
+                    )
+                    .unwrap()
+                    .await
+                    .unwrap()
+            },
+        );
+        while !done(&client_conn) {
+            client_conn.send_datagram("ping".into()).unwrap();
+            sleep(Duration::from_millis(1)).await;
+        }
+        (server_conn, client_conn)
+    })
+    .await
+    .expect("MTU discovery should make progress");
+    let mtu = client_conn.stats().path.current_mtu;
+
+    drop((server_conn, client_conn));
+    client.shutdown().await.unwrap();
+    server.shutdown().await.unwrap();
+    mtu
+}
+
+/// Being able to reach IPv4 must not cost the MTU discovery over IPv6.
+#[compio_macros::test]
+#[cfg_attr(any(non_freebsd, solarish), ignore)]
+async fn dual_stack_mtu_discovery() {
+    let _guard = subscribe();
+
+    let mtu = dual_stack_mtu(Ipv6Addr::LOCALHOST.into(), |conn| {
+        conn.stats().path.current_mtu > 1200
+    })
+    .await;
+    assert!(mtu > 1200);
+}
+
+/// The kernel may fragment these datagrams, so a larger one that arrives says
+/// nothing about the MTU.
+#[compio_macros::test]
+#[cfg_attr(not(any(freebsd, apple)), ignore)]
+async fn dual_stack_mtu_discovery_v4_mapped() {
+    let _guard = subscribe();
+
+    let mtu = dual_stack_mtu(Ipv4Addr::LOCALHOST.into(), |conn| {
+        let path = conn.stats().path;
+        path.lost_plpmtud_probes > 0 || path.current_mtu > 1200
+    })
+    .await;
+    assert_eq!(mtu, 1200);
 }

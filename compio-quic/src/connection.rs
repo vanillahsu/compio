@@ -1084,6 +1084,16 @@ impl<'a> Transmitter<'a> {
             };
             sent_segments += segments;
 
+            // Only MTU probes are larger than the current MTU. Fragmented, they
+            // would arrive anyway and prove nothing, so let them get lost.
+            if transmit.segment_size.is_none()
+                && transmit.size > conn.current_mtu() as usize
+                && socket.may_fragment_to(transmit.destination)
+            {
+                reuse(&mut self.spare, buf);
+                continue;
+            }
+
             let mut fut = Box::pin(async move { socket.send(buf, &transmit).await });
             match fut.as_mut().poll(cx) {
                 Poll::Ready(buf) => reuse(&mut self.spare, buf),

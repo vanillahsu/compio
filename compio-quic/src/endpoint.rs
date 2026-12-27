@@ -24,6 +24,8 @@ use quinn_proto::{
     EndpointEvent, ServerConfig, Transmit, VarInt,
 };
 use rustc_hash::FxHashMap as HashMap;
+#[cfg(rustls)]
+use socket2::{Domain, Protocol, Socket as Socket2, Type};
 
 use crate::{
     Connecting, ConnectionEvent, Incoming, RecvMeta, Socket,
@@ -231,6 +233,10 @@ impl EndpointInner {
             return Err(ConnectError::EndpointStopping);
         }
         if remote.is_ipv6() && !self.ipv6 {
+            return Err(ConnectError::InvalidRemoteAddress(remote));
+        }
+        // Such datagrams would never be sent.
+        if remote.ip().to_canonical().is_ipv4() && self.socket.only_v6() {
             return Err(ConnectError::InvalidRemoteAddress(remote));
         }
         let remote = if self.ipv6 {
@@ -445,6 +451,35 @@ pub(crate) fn worker_meta() -> SpawnMeta {
     SpawnMeta::capture().named("quic::endpoint")
 }
 
+/// Binds the socket of a client, dual-stack for IPv6 addresses if possible.
+#[cfg(rustls)]
+async fn bind_client(addr: impl ToSocketAddrsAsync) -> io::Result<UdpSocket> {
+    fn bind_dual_stack(addr: SocketAddr) -> io::Result<UdpSocket> {
+        let socket = Socket2::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
+        socket.set_only_v6(false)?;
+        socket.bind(&addr.into())?;
+        UdpSocket::from_std(socket.into())
+    }
+
+    let mut result = Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "could not resolve to any addresses",
+    ));
+    for addr in addr.to_socket_addrs_async().await? {
+        // Dual-stack also fails if the port is only in use for IPv4.
+        if addr.is_ipv6()
+            && let Ok(socket) = bind_dual_stack(addr)
+        {
+            return Ok(socket);
+        }
+        result = UdpSocket::bind(addr).await;
+        if result.is_ok() {
+            break;
+        }
+    }
+    result
+}
+
 /// A QUIC endpoint.
 #[derive(Debug, Clone)]
 pub struct Endpoint {
@@ -506,11 +541,12 @@ impl Endpoint {
     /// communication with any reachable IPv4 or IPv6 address respectively
     /// from an OS-assigned port.
     ///
-    /// If an IPv6 address is provided, the socket may dual-stack depending on
-    /// the platform, so as to allow communication with both IPv4 and IPv6
-    /// addresses. As such, calling this method with the address `[::]:0` is a
-    /// reasonable default to maximize the ability to connect to other
-    /// address.
+    /// If an IPv6 address is provided, attempts to make the socket dual-stack,
+    /// so as to allow communication with both IPv4 and IPv6 addresses. As such,
+    /// calling this method with the address `[::]:0` is a reasonable default to
+    /// maximize the ability to connect to other address. Where dual-stack
+    /// sockets are not available, connecting to an IPv4 address fails with
+    /// [`ConnectError::InvalidRemoteAddress`].
     ///
     /// IPv4 client is never dual-stack.
     #[cfg(rustls)]
@@ -524,8 +560,7 @@ impl Endpoint {
         addr: impl ToSocketAddrsAsync,
         meta: SpawnMeta,
     ) -> io::Result<Endpoint> {
-        // TODO: try to enable dual-stack on all platforms, notably Windows
-        let socket = UdpSocket::bind(addr).await?;
+        let socket = bind_client(addr).await?;
         Self::new_at(socket, EndpointConfig::default(), None, None, meta)
     }
 
