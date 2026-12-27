@@ -102,28 +102,40 @@ impl Metadata {
     }
 
     pub fn modified(&self) -> io::Result<SystemTime> {
-        Ok(SystemTime::UNIX_EPOCH
-            + Duration::from_secs(self.0.stat.st_mtime as _)
-            + Duration::from_nanos(self.0.stat.st_mtime_nsec as _))
+        Ok(system_time(
+            self.0.stat.st_mtime as _,
+            self.0.stat.st_mtime_nsec as _,
+        ))
     }
 
     pub fn accessed(&self) -> io::Result<SystemTime> {
-        Ok(SystemTime::UNIX_EPOCH
-            + Duration::from_secs(self.0.stat.st_atime as _)
-            + Duration::from_nanos(self.0.stat.st_atime_nsec as _))
+        Ok(system_time(
+            self.0.stat.st_atime as _,
+            self.0.stat.st_atime_nsec as _,
+        ))
     }
 
     pub fn created(&self) -> io::Result<SystemTime> {
         match self.0.created {
-            Some((secs, nsecs)) => Ok(SystemTime::UNIX_EPOCH
-                + Duration::from_secs(secs as _)
-                + Duration::from_nanos(nsecs as _)),
+            Some((secs, nsecs)) => Ok(system_time(secs, nsecs)),
             None => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "creation time is not available for the filesystem",
             )),
         }
     }
+}
+
+/// Convert the time since the Unix epoch. The seconds are negative before it,
+/// and also if FreeBSD doesn't know the creation time.
+fn system_time(secs: i64, nsecs: i64) -> SystemTime {
+    let duration = Duration::from_secs(secs.unsigned_abs());
+    let time = if secs < 0 {
+        SystemTime::UNIX_EPOCH - duration
+    } else {
+        SystemTime::UNIX_EPOCH + duration
+    };
+    time + Duration::from_nanos(nsecs as _)
 }
 
 impl MetadataExt for Metadata {

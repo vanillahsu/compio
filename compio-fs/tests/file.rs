@@ -266,3 +266,34 @@ async fn poll_once(future: impl std::future::Future) {
     })
     .await;
 }
+
+/// The times before 1970 are negative.
+#[cfg(unix)]
+#[compio_macros::test]
+async fn times_before_epoch() {
+    use std::time::{Duration, SystemTime};
+
+    let tempfile = tempfile();
+    let time = SystemTime::UNIX_EPOCH - Duration::from_millis(100_500);
+    tempfile
+        .as_file()
+        .set_times(
+            std::fs::FileTimes::new()
+                .set_accessed(time)
+                .set_modified(time),
+        )
+        .unwrap();
+
+    let meta = compio_fs::metadata(tempfile.path()).await.unwrap();
+    assert_eq!(meta.modified().unwrap(), time);
+    assert_eq!(meta.accessed().unwrap(), time);
+}
+
+/// FreeBSD reports -1 if the creation time is unknown.
+#[cfg(unix)]
+#[compio_macros::test]
+async fn created_of_device() {
+    let meta = compio_fs::metadata("/dev/null").await.unwrap();
+    let std_meta = std::fs::metadata("/dev/null").unwrap();
+    assert_eq!(meta.created().ok(), std_meta.created().ok());
+}
