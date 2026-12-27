@@ -156,6 +156,30 @@ impl<B: IoBufMut> Buffer<B> {
         self.restore_inner(buf.slice(..));
     }
 
+    /// Move the remaining data to the front, to reuse the space of the consumed
+    /// data. If the buffer was full, there is probably more data to read, so
+    /// also grow the buffer, until it reaches the given capacity.
+    pub(crate) fn compact(&mut self, max_capacity: usize) {
+        let inner = self.take_inner();
+        let pos = inner.begin();
+        let mut buf = inner.into_inner();
+        let len = buf.as_init().len();
+        if pos > 0 && pos <= len {
+            let capacity = buf.buf_capacity();
+            // SAFETY: `pos..len` is initialized, and so is `0..len - pos` after
+            // the move.
+            unsafe {
+                buf.copy_within(pos..len, 0);
+                buf.set_len(len - pos);
+            }
+            if len == capacity && capacity < max_capacity {
+                // It's fine if the buffer cannot grow.
+                let _ = buf.reserve(capacity);
+            }
+        }
+        self.restore_inner(buf.slice(..));
+    }
+
     /// Reserve additional capacity in the buffer.
     ///
     /// # Panics

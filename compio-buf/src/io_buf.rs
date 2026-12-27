@@ -889,9 +889,7 @@ impl SetLen for std::io::BorrowedBuf<'static, u8> {
 #[cfg(feature = "arrayvec")]
 impl<const N: usize> SetLen for arrayvec::ArrayVec<u8, N> {
     unsafe fn set_len(&mut self, len: usize) {
-        if (**self).buf_len() < len {
-            unsafe { self.set_len(len) };
-        }
+        unsafe { self.set_len(len) };
     }
 }
 
@@ -901,9 +899,7 @@ where
     [u8; N]: smallvec::Array<Item = u8>,
 {
     unsafe fn set_len(&mut self, len: usize) {
-        if (**self).buf_len() < len {
-            unsafe { self.set_len(len) };
-        }
+        unsafe { self.set_len(len) };
     }
 }
 

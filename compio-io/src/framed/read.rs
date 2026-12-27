@@ -9,6 +9,10 @@ use futures_util::Stream;
 use super::*;
 use crate::{AsyncReadExt, PinBoxFuture, buffer::Buffer, framed::frame::Framer};
 
+/// The buffer doesn't grow for more frames in a read beyond this capacity. It
+/// still grows if a frame is larger.
+const MAX_GROWTH: usize = 64 * 1024;
+
 type ReadResult<B> = BufResult<usize, Buffer<B>>;
 
 pub struct State<Io, B> {
@@ -106,6 +110,7 @@ where
                         return Poll::Ready(Some(decoded));
                     }
 
+                    buf.compact(MAX_GROWTH);
                     buf.reserve(16);
 
                     let fut = Box::pin(async move {
