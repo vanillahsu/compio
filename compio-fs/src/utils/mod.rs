@@ -75,7 +75,14 @@ pub async fn write<P: AsRef<Path>, B: IoBuf>(path: P, buf: B) -> BufResult<(), B
 /// Read the entire contents of a file into a bytes vector.
 pub async fn read<P: AsRef<Path>>(path: P) -> io::Result<Vec<u8>> {
     let file = File::open(path).await?;
-    let BufResult(res, buffer) = file.read_to_end_at(Vec::new(), 0).await;
+    let mut buffer = Vec::new();
+    if let Ok(metadata) = file.metadata().await
+        && metadata.is_file()
+    {
+        // Read a file of the expected size at once.
+        buffer.try_reserve_exact(usize::try_from(metadata.len()).unwrap_or(0))?;
+    }
+    let BufResult(res, buffer) = file.read_to_end_at(buffer, 0).await;
     res?;
     Ok(buffer)
 }

@@ -12,6 +12,25 @@ async fn path_read_write() {
 }
 
 #[compio_macros::test]
+async fn read_sizes() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("file");
+    for size in [0, 1, 32, 8191, 8192, 8193, 1_000_000] {
+        let data: Vec<u8> = (0..size as u32).map(|i| i as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        assert!(compio_fs::read(&path).await.unwrap() == data);
+    }
+}
+
+/// The size of these files is reported as zero.
+#[cfg(target_os = "linux")]
+#[compio_macros::test]
+async fn read_proc() {
+    let data = compio_fs::read("/proc/self/status").await.unwrap();
+    assert!(data.starts_with(b"Name:"));
+}
+
+#[compio_macros::test]
 async fn create_dir() {
     let base_dir = tempfile::tempdir().unwrap();
     let new_dir = base_dir.path().join("foo");

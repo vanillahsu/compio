@@ -823,6 +823,43 @@ fn buf_reader_large_read() {
     })
 }
 
+#[test]
+fn read_to_end_calls() {
+    block_on(async {
+        let data: Vec<u8> = (0..20_000u32).map(|i| i as u8).collect();
+
+        // An exactly fitting buffer is not reallocated.
+        let mut reader = DuplexRecorder::new(data.clone());
+        let mut buf = Vec::new();
+        buf.reserve_exact(data.len());
+        let capacity = buf.capacity();
+        let (len, buf) = reader.read_to_end(buf).await.unwrap();
+        assert_eq!(len, data.len());
+        assert!(buf == data);
+        assert_eq!(buf.capacity(), capacity);
+        assert_eq!(reader.read_calls, 2);
+
+        // There is more data than expected.
+        for capacity in [1, 100, data.len() - 1, data.len() - 32, data.len() - 33] {
+            let mut reader = DuplexRecorder::new(data.clone());
+            let buf = Vec::with_capacity(capacity);
+            let (len, buf) = reader.read_to_end(buf).await.unwrap();
+            assert_eq!(len, data.len());
+            assert!(buf == data);
+
+            let buf = Vec::with_capacity(capacity);
+            let (len, buf) = data[..].read_to_end_at(buf, 0).await.unwrap();
+            assert_eq!(len, data.len());
+            assert!(buf == data);
+        }
+
+        let mut reader = DuplexRecorder::new(data.clone());
+        let (_, buf) = reader.read_to_end(vec![]).await.unwrap();
+        assert!(buf == data);
+        assert!(reader.read_calls <= 4, "{}", reader.read_calls);
+    })
+}
+
 /// Many small buffers are still merged, because some readers only fill the
 /// first one.
 #[test]

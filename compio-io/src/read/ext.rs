@@ -8,7 +8,7 @@ use compio_buf::{
 
 use crate::{
     AsyncRead, AsyncReadAt, IoResult, framed,
-    util::{Splittable, Take},
+    util::{DEFAULT_BUF_SIZE, Splittable, Take},
 };
 
 /// Shared code for read a scalar value from the underlying reader.
@@ -92,12 +92,44 @@ macro_rules! loop_read_vectored {
     }};
 }
 
+/// The size of the read which checks whether an exactly fitting buffer has all
+/// the data.
+const PROBE_SIZE: usize = 32;
+
+/// The minimum space of the other reads of `read_to_end`.
+const MIN_READ_SIZE: usize = DEFAULT_BUF_SIZE;
+
 macro_rules! loop_read_to_end {
-    ($buf:ident, $tracker:ident : $tracker_ty:ty,loop $read_expr:expr) => {{
+    (
+        $buf:ident,
+        $tracker:ident :
+        $tracker_ty:ty,loop
+        $read_expr:expr,probe |
+        $probe:ident |
+        $probe_expr:expr
+    ) => {{
         let mut $tracker: $tracker_ty = 0;
+        let start_capacity = $buf.capacity();
         loop {
             if $buf.len() == $buf.capacity() {
-                $buf.reserve(32);
+                if $buf.capacity() == start_capacity && $tracker > 0 {
+                    // The buffer may fit exactly. Look for more data before
+                    // growing it.
+                    let $probe = Vec::<u8>::with_capacity(PROBE_SIZE);
+                    match $probe_expr.await {
+                        BufResult(Ok(0), _) => break,
+                        BufResult(Ok(read), probe) => {
+                            $tracker += read as $tracker_ty;
+                            $buf.reserve(MIN_READ_SIZE);
+                            $buf.extend_from_slice(&probe[..read]);
+                        }
+                        BufResult(Err(ref e), _)
+                            if e.kind() == ::std::io::ErrorKind::Interrupted => {}
+                        BufResult(Err(e), _) => return BufResult(Err(e), $buf),
+                    }
+                    continue;
+                }
+                $buf.reserve(MIN_READ_SIZE);
             }
             match $read_expr.await.into_inner() {
                 BufResult(Ok(0), buf) => {
@@ -181,7 +213,7 @@ pub trait AsyncReadExt: AsyncRead {
         &mut self,
         mut buf: t_alloc!(Vec, u8, A),
     ) -> BufResult<usize, t_alloc!(Vec, u8, A)> {
-        loop_read_to_end!(buf, total: usize, loop self.read(buf.slice(total..)))
+        loop_read_to_end!(buf, total: usize, loop self.read(buf.slice(total..)), probe |probe| self.read(probe))
     }
 
     /// Read the exact number of bytes required to fill the vectored buf.
@@ -326,7 +358,7 @@ pub trait AsyncReadAtExt: AsyncReadAt {
         mut buffer: t_alloc!(Vec, u8, A),
         pos: u64,
     ) -> BufResult<usize, t_alloc!(Vec, u8, A)> {
-        loop_read_to_end!(buffer, total: u64, loop self.read_at(buffer.slice(total as usize..), pos + total))
+        loop_read_to_end!(buffer, total: u64, loop self.read_at(buffer.slice(total as usize..), pos + total), probe |probe| self.read_at(probe, pos + total))
     }
 
     /// Like [`AsyncReadExt::read_vectored_exact`], expect that it reads at a
