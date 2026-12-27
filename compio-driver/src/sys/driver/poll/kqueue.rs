@@ -1,16 +1,22 @@
+#[cfg(aio)]
+use std::time::Instant;
 use std::{
     collections::VecDeque,
     io,
     os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd},
     sync::Arc,
     task::{Poll, Waker},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use super::op::*;
 use crate::{
     AsyncifyPool, CompletionQueue, Entry,
-    sys::{driver::AwakeFlag, extra::PollExtra, prelude::*},
+    sys::{
+        driver::{AwakeFlag, drop_deadline},
+        extra::PollExtra,
+        prelude::*,
+    },
 };
 
 const NOTIFY_IDENT: libc::uintptr_t = 0;
@@ -887,7 +893,7 @@ impl AsRawFd for Driver {
 
 impl Drop for Driver {
     fn drop(&mut self) {
-        let deadline = Instant::now() + self.drop_timeout;
+        let deadline = drop_deadline(self.drop_timeout);
         #[cfg(aio)]
         self.drain_aio_for_drop(deadline);
         self.pool.drain_for_drop(deadline);

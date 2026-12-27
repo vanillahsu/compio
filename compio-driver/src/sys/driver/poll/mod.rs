@@ -12,7 +12,6 @@ mod polling_impl {
         collections::{HashMap, VecDeque},
         num::NonZeroUsize,
         sync::Arc,
-        time::Instant,
     };
 
     use polling::{Event, Events, Poller};
@@ -21,7 +20,11 @@ mod polling_impl {
     use crate::{
         AsyncifyPool, CompletionQueue, Entry,
         key::BorrowedKey,
-        sys::{driver::AwakeFlag, extra::PollExtra, prelude::*},
+        sys::{
+            driver::{AwakeFlag, drop_deadline},
+            extra::PollExtra,
+            prelude::*,
+        },
     };
 
     #[derive(Debug, Default)]
@@ -544,7 +547,7 @@ mod polling_impl {
 
     impl Drop for Driver {
         fn drop(&mut self) {
-            let deadline = Instant::now() + self.drop_timeout;
+            let deadline = drop_deadline(self.drop_timeout);
             for fd in self.state.registry.keys() {
                 unsafe {
                     let fd = BorrowedFd::borrow_raw(*fd);

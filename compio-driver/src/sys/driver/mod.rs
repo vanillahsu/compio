@@ -1,7 +1,7 @@
-use std::sync::atomic::{AtomicU8, Ordering};
 #[cfg(any(windows, io_uring))]
+use std::io;
 use std::{
-    io,
+    sync::atomic::{AtomicU8, Ordering},
     time::{Duration, Instant},
 };
 
@@ -55,7 +55,7 @@ pub(crate) trait CancelOnDrop {
 
     /// Cancel kernel operations and return the shared drop deadline.
     fn shutdown(&mut self, timeout: Duration) -> Instant {
-        let deadline = Instant::now() + timeout;
+        let deadline = drop_deadline(timeout);
 
         // Reap whatever has already finished, so that a driver that is only
         // dropping stale completions does not cancel anything.
@@ -99,6 +99,16 @@ pub(crate) trait CancelOnDrop {
         }
         deadline
     }
+}
+
+/// The time to stop waiting for the operations when dropping a driver. If the
+/// timeout is too long to be represented, it is far in the future.
+fn drop_deadline(timeout: Duration) -> Instant {
+    /// About 30 years.
+    const FAR_FUTURE: Duration = Duration::from_secs(86400 * 365 * 30);
+
+    let now = Instant::now();
+    now.checked_add(timeout).unwrap_or_else(|| now + FAR_FUTURE)
 }
 
 const IDLE: u8 = 0b00;
