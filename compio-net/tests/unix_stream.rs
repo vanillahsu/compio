@@ -116,3 +116,32 @@ async fn large_transfer() -> std::io::Result<()> {
     assert!(buf[LEN * 2..] == expected[LEN / 2..]);
     Ok(())
 }
+
+#[cfg(unix)]
+fn pair() -> (UnixStream, UnixStream) {
+    let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
+    (
+        UnixStream::from_std(a).unwrap(),
+        UnixStream::from_std(b).unwrap(),
+    )
+}
+
+#[cfg(unix)]
+#[compio_macros::test]
+async fn write_with_empty_ancillary() {
+    use compio_io::ancillary::AsyncWriteAncillary;
+
+    let (mut client, mut server) = pair();
+    let (len, _) = client
+        .write_with_ancillary("hello", AncillaryBuf::<64>::new())
+        .await
+        .unwrap();
+    assert_eq!(len, 5);
+    let (len, _) = client
+        .write_vectored_with_ancillary(["wor", "ld"], Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(len, 5);
+    let (_, buffer) = server.read_exact(Vec::with_capacity(10)).await.unwrap();
+    assert_eq!(buffer, b"helloworld");
+}

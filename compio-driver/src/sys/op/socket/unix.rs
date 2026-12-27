@@ -430,7 +430,13 @@ impl<T: IoVectoredBuf, C: IoBuf, S> SendMsg<T, C, S> {
         }
         ctrl.msg.msg_iov = ctrl.slices.as_ptr() as _;
         ctrl.msg.msg_iovlen = ctrl.slices.len() as _;
-        ctrl.msg.msg_control = self.control.buf_ptr() as _;
+        // The BSDs reject a control buffer smaller than a header, unless the
+        // pointer is null.
+        ctrl.msg.msg_control = if self.control.buf_len() == 0 {
+            std::ptr::null_mut()
+        } else {
+            self.control.buf_ptr() as _
+        };
         ctrl.msg.msg_controllen = self.control.buf_len() as _;
     }
 }

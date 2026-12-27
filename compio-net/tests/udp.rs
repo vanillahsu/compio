@@ -279,3 +279,25 @@ async fn recv_empty_datagram_behind() {
 async fn recv_error_behind() {
     recv_behind_datagram(true).await
 }
+
+#[cfg(unix)]
+#[compio_macros::test]
+async fn send_msg_with_empty_control() {
+    let passive = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = passive.local_addr().unwrap();
+    let active = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+    let control = AncillaryBuf::<64>::new();
+    let (len, _) = active.send_msg("foo", control, addr).await.unwrap();
+    assert_eq!(len, 3);
+    let (len, _) = active
+        .send_msg_vectored(["b", "ar"], Vec::new(), addr)
+        .await
+        .unwrap();
+    assert_eq!(len, 3);
+
+    for msg in ["foo", "bar"] {
+        let (_, buffer) = passive.recv(Vec::with_capacity(8)).await.unwrap();
+        assert_eq!(buffer, msg.as_bytes());
+    }
+}
