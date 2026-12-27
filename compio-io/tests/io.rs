@@ -264,6 +264,17 @@ fn writev_at() {
 }
 
 #[test]
+fn repeat_read_overwrites() {
+    block_on(async {
+        // The length should not be larger than the capacity.
+        let mut src = compio_io::repeat(42);
+        let (len, buf) = src.read(vec![0u8; 4]).await.unwrap();
+        assert_eq!(len, buf.capacity());
+        assert_eq!(buf, vec![42; len]);
+    })
+}
+
+#[test]
 fn repeat_read_vectored() {
     block_on(async {
         let mut src = compio_io::repeat(42);
