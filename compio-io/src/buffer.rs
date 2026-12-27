@@ -125,6 +125,12 @@ impl<B: IoBufMut> Buffer<B> {
         self.buf().is_empty()
     }
 
+    /// The capacity of the whole buffer.
+    #[inline]
+    pub(crate) fn capacity(&mut self) -> usize {
+        self.buf_mut().buf_capacity()
+    }
+
     /// All bytes in the buffer have been read
     #[inline]
     pub fn all_done(&self) -> bool {

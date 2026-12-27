@@ -794,3 +794,56 @@ fn buf_writer_flushes_inner_writer() {
         assert_eq!(inner.flush_count, 1);
     })
 }
+
+#[test]
+fn buf_reader_large_read() {
+    block_on(async {
+        let data: Vec<u8> = (0..100).collect();
+        let mut reader = BufReader::with_capacity(8, DuplexRecorder::new(data.clone()));
+
+        // The buffered data comes first.
+        let (_, buf) = reader.read_exact(Vec::with_capacity(3)).await.unwrap();
+        assert_eq!(buf, data[..3]);
+        let (len, buf) = reader.read(Vec::with_capacity(50)).await.unwrap();
+        assert_eq!((len, &buf[..]), (5, &data[3..8]));
+
+        // The buffer is empty now, so it is not used.
+        let (len, buf) = reader.read(Vec::with_capacity(50)).await.unwrap();
+        assert_eq!((len, &buf[..]), (50, &data[8..58]));
+        let bufs = [Vec::new(), Vec::with_capacity(8)];
+        let (len, bufs) = reader.read_vectored(bufs).await.unwrap();
+        assert_eq!((len, bufs.concat()), (8, data[58..66].to_vec()));
+
+        // Small reads are buffered again.
+        for i in 66..74 {
+            assert_eq!(reader.read_u8().await.unwrap(), i);
+        }
+        let inner = reader.into_inner();
+        assert_eq!((inner.read_calls, inner.read_vectored_calls), (3, 1));
+    })
+}
+
+/// Many small buffers are still merged, because some readers only fill the
+/// first one.
+#[test]
+fn buf_reader_small_vectored() {
+    block_on(async {
+        let data: Vec<u8> = (0..40).collect();
+        let mut reader = BufReader::with_capacity(8, DuplexRecorder::new(data.clone()));
+        let bufs: Vec<Vec<u8>> = (0..20).map(|_| Vec::with_capacity(2)).collect();
+        let (_, bufs) = reader.read_vectored_exact(bufs).await.unwrap();
+        assert_eq!(bufs.concat(), data);
+        let inner = reader.into_inner();
+        assert_eq!((inner.read_calls, inner.read_vectored_calls), (5, 0));
+    })
+}
+
+#[test]
+fn read_vectored_past_end() {
+    block_on(async {
+        let mut cursor = Cursor::new(vec![1u8; 10]);
+        cursor.set_position(11);
+        let (len, _) = cursor.read_vectored([vec![0u8; 4]]).await.unwrap();
+        assert_eq!(len, 0);
+    })
+}

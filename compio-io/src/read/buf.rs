@@ -1,5 +1,6 @@
 use compio_buf::{
-    BufResult, IntoInner, IoBuf, IoBufExt, IoBufMut, IoVectoredBuf, IoVectoredBufMut, buf_try,
+    BufResult, IntoInner, IoBuf, IoBufExt, IoBufMut, IoBufMutExt, IoVectoredBuf, IoVectoredBufMut,
+    buf_try,
 };
 use futures_util::FutureExt;
 
@@ -74,10 +75,19 @@ impl<R> BufReader<R> {
             buf: Buffer::with_capacity(cap),
         }
     }
+
+    /// Whether to read directly, because nothing is buffered, and buffering
+    /// would only split the read and copy the data.
+    fn should_bypass(&mut self, len: usize) -> bool {
+        len >= self.buf.capacity() && self.buf.all_done()
+    }
 }
 
 impl<R: AsyncRead> AsyncRead for BufReader<R> {
-    async fn read<B: IoBufMut>(&mut self, buf: B) -> BufResult<usize, B> {
+    async fn read<B: IoBufMut>(&mut self, mut buf: B) -> BufResult<usize, B> {
+        if self.should_bypass(buf.buf_capacity()) {
+            return self.reader.read(buf).await;
+        }
         let (mut slice, buf) = buf_try!(self.fill_buf().await, buf);
         slice.read(buf).await.map_res(|res| {
             self.consume(res);
@@ -85,7 +95,15 @@ impl<R: AsyncRead> AsyncRead for BufReader<R> {
         })
     }
 
-    async fn read_vectored<V: IoVectoredBufMut>(&mut self, buf: V) -> BufResult<usize, V> {
+    async fn read_vectored<V: IoVectoredBufMut>(&mut self, mut buf: V) -> BufResult<usize, V> {
+        // The reader may only fill the first buffer, so it has to be large.
+        // SAFETY: Nothing is written to the buffers.
+        let first = unsafe { buf.iter_uninit_slice() }
+            .map(|buf| buf.len())
+            .find(|len| *len > 0);
+        if self.should_bypass(first.unwrap_or(0)) {
+            return self.reader.read_vectored(buf).await;
+        }
         let (mut slice, buf) = buf_try!(self.fill_buf().await, buf);
         slice.read_vectored(buf).await.map_res(|res| {
             self.consume(res);
