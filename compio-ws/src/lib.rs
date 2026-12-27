@@ -171,6 +171,52 @@ impl IntoMaybeTlsStream<SocketWithState> for UnixStream {
     }
 }
 
+/// The reader waits for the peer to read if the size of the pending pongs
+/// exceeds this limit. Otherwise a peer which only sends pings could make us
+/// use any amount of memory.
+const MAX_PENDING_PONGS: usize = 64 << 10;
+
+/// The maximum size of the header and the mask of a frame.
+const MAX_FRAME_HEADER: usize = 14;
+
+/// The maximum size of a close frame.
+const MAX_CLOSE_FRAME: usize = 125 + MAX_FRAME_HEADER;
+
+/// What is queued since the last complete flush.
+#[derive(Debug, Default)]
+struct Unflushed {
+    /// The reader has returned a message before the flush completed.
+    by_reader: bool,
+    /// The size of the pongs.
+    pongs: usize,
+    /// The size of all frames. Some of them may have been sent already.
+    total: usize,
+}
+
+impl Unflushed {
+    /// Add the reply to a ping. Returns `false` if there are too many of them,
+    /// or if a close frame may not fit into the write buffer after it.
+    fn add_pong(&mut self, len: usize, max_write_buffer_size: usize) -> bool {
+        let len = len + MAX_FRAME_HEADER;
+        let total = self.total.saturating_add(len);
+        if self.pongs + len > MAX_PENDING_PONGS
+            || total.saturating_add(MAX_CLOSE_FRAME) > max_write_buffer_size
+        {
+            return false;
+        }
+        self.pongs += len;
+        self.total = total;
+        true
+    }
+
+    fn add_message(&mut self, len: usize) {
+        self.total = self
+            .total
+            .saturating_add(len)
+            .saturating_add(MAX_FRAME_HEADER);
+    }
+}
+
 /// The wakers of the reader and the writer.
 ///
 /// The halves of a split stream may wait in different tasks, but the reader
@@ -212,6 +258,7 @@ pin_project! {
         #[pin]
         inner: async_tungstenite::WebSocketStream<MaybePollStream<S>>,
         next_item: Option<Option<Result<Message, WsError>>>,
+        unflushed: Unflushed,
         // The error of flushing the replies, which is returned after the item.
         flush_error: Option<WsError>,
         wakers: Arc<Wakers>,
@@ -281,6 +328,7 @@ impl<S: AsFd + 'static> WebSocketStream<S> {
         WebSocketStream {
             inner,
             next_item: None,
+            unflushed: Unflushed::default(),
             flush_error: None,
             wakers: Arc::default(),
         }
@@ -317,29 +365,58 @@ impl<S: AsFd> IntoInner for WebSocketStream<S> {
     }
 }
 
+/// Flush the messages and the underlying stream.
+fn poll_flush<S: AsFd + 'static>(
+    mut inner: Pin<&mut async_tungstenite::WebSocketStream<MaybePollStream<S>>>,
+    unflushed: &mut Unflushed,
+    cx: &mut Context<'_>,
+) -> Poll<Result<(), WsError>> {
+    let mut res = ready!(inner.as_mut().poll_flush(cx));
+    if res.is_ok() {
+        let stream = Pin::new(inner.get_mut().get_mut());
+        res = ready!(futures_util::AsyncWrite::poll_flush(stream, cx)).map_err(WsError::from);
+    }
+    *unflushed = Unflushed::default();
+    Poll::Ready(res)
+}
+
+/// The error of flushing the replies. The caller will find out by itself if the
+/// connection is closed.
+fn flush_error(res: Poll<Result<(), WsError>>) -> Option<WsError> {
+    match res {
+        Poll::Ready(Err(WsError::ConnectionClosed | WsError::AlreadyClosed)) => None,
+        Poll::Ready(Err(error)) => Some(error),
+        _ => None,
+    }
+}
+
 impl<S: AsFd + 'static> Sink<Message> for WebSocketStream<S> {
     type Error = WsError;
 
     fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), WsError>> {
-        let this = self.project();
-        let waker = this.wakers.register_write(cx);
-        this.inner.poll_ready(&mut Context::from_waker(&waker))
-    }
-
-    fn start_send(self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
-        self.project().inner.start_send(item)
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         let mut this = self.project();
         let waker = this.wakers.register_write(cx);
         let cx = &mut Context::from_waker(&waker);
-        ready!(this.inner.as_mut().poll_flush(cx))?;
-        ready!(futures_util::AsyncWrite::poll_flush(
-            Pin::new(this.inner.get_mut().get_mut()),
-            cx
-        ))?;
-        Poll::Ready(Ok(()))
+        // The replies may have filled the write buffer.
+        if this.unflushed.by_reader {
+            let res = ready!(poll_flush(this.inner.as_mut(), this.unflushed, cx));
+            if let Some(error) = flush_error(Poll::Ready(res)) {
+                return Poll::Ready(Err(error));
+            }
+        }
+        this.inner.poll_ready(cx)
+    }
+
+    fn start_send(self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
+        let this = self.project();
+        this.unflushed.add_message(item.len());
+        this.inner.start_send(item)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        let this = self.project();
+        let waker = this.wakers.register_write(cx);
+        poll_flush(this.inner, this.unflushed, &mut Context::from_waker(&waker))
     }
 
     fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
@@ -361,29 +438,42 @@ impl<S: AsFd + 'static> Stream for WebSocketStream<S> {
                 break Poll::Ready(Some(Err(error)));
             }
             if this.next_item.is_some() {
-                // Send the replies before returning the item.
-                let mut res = ready!(this.inner.as_mut().poll_flush(cx));
-                if res.is_ok() {
-                    res = ready!(futures_util::AsyncWrite::poll_flush(
-                        Pin::new(this.inner.get_mut().get_mut()),
-                        cx
-                    ))
-                    .map_err(WsError::from);
+                // Send the replies before returning the item. Don't wait for
+                // the peer to read them, because it may be waiting for us to
+                // read. The exceptions are the last message, as the caller
+                // usually doesn't read any more after it, and too many pings.
+                let res = poll_flush(this.inner.as_mut(), this.unflushed, cx);
+                if res.is_pending() {
+                    let max = this.inner.get_config().max_write_buffer_size;
+                    let wait = match this.next_item {
+                        Some(Some(Ok(Message::Close(_)))) => true,
+                        Some(Some(Ok(Message::Ping(data)))) => {
+                            !this.unflushed.add_pong(data.len(), max)
+                        }
+                        _ => false,
+                    };
+                    if wait {
+                        break Poll::Pending;
+                    }
                 }
                 let item = this.next_item.take().expect("next_item should be Some");
-                // Don't lose the received message. Otherwise the stream has
-                // ended already.
-                if let Err(error) = res
-                    && matches!(item, Some(Ok(_)))
-                    && !matches!(error, WsError::ConnectionClosed | WsError::AlreadyClosed)
-                {
-                    *this.flush_error = Some(error);
+                // Otherwise the stream has ended already.
+                let has_message = matches!(item, Some(Ok(_)));
+                this.unflushed.by_reader = has_message && res.is_pending();
+                if has_message {
+                    // Don't lose the received message.
+                    *this.flush_error = flush_error(res);
                 }
                 break Poll::Ready(item);
-            } else {
-                let item = ready!(this.inner.as_mut().poll_next(cx));
-                *this.next_item = Some(item);
             }
+            if this.unflushed.by_reader {
+                let res = poll_flush(this.inner.as_mut(), this.unflushed, cx);
+                if let Some(error) = flush_error(res) {
+                    break Poll::Ready(Some(Err(error)));
+                }
+            }
+            let item = ready!(this.inner.as_mut().poll_next(cx));
+            *this.next_item = Some(item);
         }
     }
 }
