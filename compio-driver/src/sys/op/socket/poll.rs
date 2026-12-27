@@ -155,6 +155,12 @@ unsafe impl<T: IoBufMut, S: AsSocketState> OpCode for Recv<T, S> {
         Ok(decision)
     }
 
+    #[cfg(kqueue)]
+    fn pre_submit_unpinned(&mut self) -> Option<io::Result<Decision>> {
+        // There may be data already, especially after a full receive.
+        Some(self.pre_submit(&mut ()))
+    }
+
     fn op_type(&mut self, _: &mut Self::Control) -> Option<OpType> {
         Some(OpType::fd(self.fd.as_fd().as_raw_fd()))
     }
@@ -327,6 +333,12 @@ unsafe impl<T: IoBufMut, S: AsFd> OpCode for RecvFrom<T, S> {
 
     fn pre_submit(&mut self, _: &mut Self::Control) -> io::Result<Decision> {
         decide(self.header.fd(), Readable, || self.call())
+    }
+
+    #[cfg(kqueue)]
+    fn pre_submit_unpinned(&mut self) -> Option<io::Result<Decision>> {
+        // There may be more datagrams already.
+        Some(self.pre_submit(&mut ()))
     }
 
     fn op_type(&mut self, _: &mut Self::Control) -> Option<OpType> {

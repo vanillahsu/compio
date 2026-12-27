@@ -44,6 +44,11 @@ unsafe impl<S: AsSocketState> OpCode for RecvManaged<S> {
         self.op.pre_submit(control)
     }
 
+    #[cfg(kqueue)]
+    fn pre_submit_unpinned(&mut self) -> Option<io::Result<Decision>> {
+        self.op.pre_submit_unpinned()
+    }
+
     fn op_type(&mut self, control: &mut Self::Control) -> Option<crate::OpType> {
         self.op.op_type(control)
     }
@@ -74,6 +79,11 @@ unsafe impl<S: AsFd> OpCode for RecvFromManaged<S> {
         self.op.pre_submit(control)
     }
 
+    #[cfg(kqueue)]
+    fn pre_submit_unpinned(&mut self) -> Option<io::Result<Decision>> {
+        self.op.pre_submit_unpinned()
+    }
+
     fn op_type(&mut self, control: &mut Self::Control) -> Option<OpType> {
         self.op.op_type(control)
     }
@@ -85,6 +95,8 @@ unsafe impl<S: AsFd> OpCode for RecvFromManaged<S> {
 
 unsafe impl<S: AsFd> OpCode for RecvFromMulti<S> {
     type Control = ();
+
+    // Don't forward `pre_submit_unpinned`, because `set_result` is needed.
 
     fn pre_submit(&mut self, control: &mut Self::Control) -> io::Result<Decision> {
         self.op.pre_submit(control)
