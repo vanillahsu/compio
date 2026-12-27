@@ -29,3 +29,16 @@ async fn rename() {
     dir.remove_dir("test2").await.unwrap();
     assert!(dir.open_dir("test2").await.is_err());
 }
+
+/// It is not the directory itself.
+#[cfg(unix)]
+#[compio_macros::test]
+async fn metadata_of_empty_path() {
+    let dir = Dir::open(".").await.unwrap();
+    for res in [dir.metadata("").await, dir.symlink_metadata("").await] {
+        assert_eq!(
+            res.map(|meta| meta.len()).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+    }
+}

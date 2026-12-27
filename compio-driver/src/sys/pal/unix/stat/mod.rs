@@ -43,19 +43,16 @@ cfg_select! {
     }
     _ => {
         pub fn stat<Fd: AsFd>(dirfd: Fd, path: &CStr, follow_symlink: bool) -> io::Result<FileAttr> {
-            use rustix::fs::{fstat, statat};
-
-            let stat = if path.is_empty() {
-                fstat(dirfd)?
+            let flags = if follow_symlink {
+                AtFlags::empty()
             } else {
-                let flags = if follow_symlink {
-                    AtFlags::empty()
-                } else {
-                    AtFlags::SYMLINK_NOFOLLOW
-                };
-                statat(dirfd, path, flags)?
+                AtFlags::SYMLINK_NOFOLLOW
             };
-            Ok(FileAttr::from_stat(stat))
+            Ok(FileAttr::from_stat(rustix::fs::statat(dirfd, path, flags)?))
+        }
+
+        pub fn fstat<Fd: AsFd>(fd: Fd) -> io::Result<FileAttr> {
+            Ok(FileAttr::from_stat(rustix::fs::fstat(fd)?))
         }
     }
 }

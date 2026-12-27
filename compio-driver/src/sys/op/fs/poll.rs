@@ -194,7 +194,7 @@ unsafe impl<S: AsFd> OpCode for FileStat<S> {
     }
 
     fn operate(&mut self, _: &mut Self::Control) -> Poll<io::Result<usize>> {
-        self.stat = stat(self.fd.as_fd(), c"", false)?;
+        self.stat = fstat(self.fd.as_fd())?;
 
         Poll::Ready(Ok(0))
     }

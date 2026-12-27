@@ -297,3 +297,17 @@ async fn created_of_device() {
     let std_meta = std::fs::metadata("/dev/null").unwrap();
     assert_eq!(meta.created().ok(), std_meta.created().ok());
 }
+
+#[cfg(unix)]
+#[compio_macros::test]
+async fn metadata_of_empty_path() {
+    for res in [
+        compio_fs::metadata("").await,
+        compio_fs::symlink_metadata("").await,
+    ] {
+        assert_eq!(
+            res.map(|meta| meta.len()).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+    }
+}

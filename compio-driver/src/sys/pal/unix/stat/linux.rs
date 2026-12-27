@@ -7,18 +7,28 @@ pub const STATX_MASK: StatxFlags = StatxFlags::ALL
     .union(StatxFlags::DIOALIGN);
 
 pub fn statx<Fd: AsFd>(dirfd: Fd, path: &CStr, follow_symlink: bool) -> io::Result<Statx> {
-    let mut flags = AtFlags::EMPTY_PATH;
-    if !follow_symlink {
-        flags |= AtFlags::SYMLINK_NOFOLLOW;
-    }
+    let flags = if follow_symlink {
+        AtFlags::empty()
+    } else {
+        AtFlags::SYMLINK_NOFOLLOW
+    };
 
     let statx = fs::statx(dirfd, path, flags, STATX_MASK)?;
     Ok(statx)
 }
 
+pub fn fstatx<Fd: AsFd>(fd: Fd) -> io::Result<Statx> {
+    Ok(fs::statx(fd, c"", AtFlags::EMPTY_PATH, STATX_MASK)?)
+}
+
 #[allow(dead_code)]
 pub fn stat<Fd: AsFd>(dirfd: Fd, path: &CStr, follow_symlink: bool) -> io::Result<FileAttr> {
     statx(dirfd, path, follow_symlink).map(statx_to_attr)
+}
+
+#[allow(dead_code)]
+pub fn fstat<Fd: AsFd>(fd: Fd) -> io::Result<FileAttr> {
+    fstatx(fd).map(statx_to_attr)
 }
 
 /// Convert a [`Statx`] into a [`FileAttr`], carrying the birth time separately

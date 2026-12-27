@@ -131,7 +131,7 @@ unsafe impl<S: AsFd> OpCode for FileStat<S> {
     }
 
     fn call_blocking(&mut self, _control: &mut Self::Control) -> io::Result<usize> {
-        self.stat = pal::statx(self.fd.as_fd(), c"", false)?;
+        self.stat = pal::fstatx(self.fd.as_fd())?;
 
         Ok(0)
     }
@@ -169,10 +169,11 @@ unsafe impl<S: AsFd> OpCode for PathStat<S> {
     type Control = ();
 
     fn create_entry(&mut self, _control: &mut Self::Control) -> OpEntry {
-        let mut flags = libc::AT_EMPTY_PATH;
-        if !self.follow_symlink {
-            flags |= libc::AT_SYMLINK_NOFOLLOW;
-        }
+        let flags = if self.follow_symlink {
+            0
+        } else {
+            libc::AT_SYMLINK_NOFOLLOW
+        };
         opcode::Statx::new(
             Fd(self.dirfd.as_fd().as_raw_fd()),
             self.path.as_ptr(),
