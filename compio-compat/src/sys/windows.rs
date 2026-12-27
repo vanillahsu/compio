@@ -31,7 +31,8 @@ impl WindowsAdapter {
         let event_handle = unsafe { OwnedHandle::from_raw_handle(event as RawHandle) };
 
         let timeout = match timeout {
-            Some(timeout) => timeout.as_millis() as u32,
+            // The runtime waits again if the timeout is too long.
+            Some(timeout) => timeout.as_millis().min(INFINITE as u128 - 1) as u32,
             None => INFINITE,
         };
 

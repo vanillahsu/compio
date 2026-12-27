@@ -768,6 +768,7 @@ fn create_result(result: i32) -> io::Result<usize> {
 
 fn timespec(duration: std::time::Duration) -> Timespec {
     Timespec::new()
-        .sec(duration.as_secs())
+        // It is signed in the kernel.
+        .sec(duration.as_secs().min(i64::MAX as u64))
         .nsec(duration.subsec_nanos())
 }

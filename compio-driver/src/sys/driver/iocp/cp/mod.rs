@@ -117,7 +117,8 @@ impl CompletionPort {
     ) -> io::Result<usize> {
         let mut recv_count = 0;
         let timeout = match timeout {
-            Some(timeout) => timeout.as_millis() as u32,
+            // The caller waits again if the timeout is too long.
+            Some(timeout) => timeout.as_millis().min(INFINITE as u128 - 1) as u32,
             None => INFINITE,
         };
         syscall!(

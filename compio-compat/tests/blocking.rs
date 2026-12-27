@@ -9,7 +9,7 @@ use std::{
 };
 
 use compio_buf::BufResult;
-use compio_compat::{RuntimeCompat, TokioAdapter};
+use compio_compat::{Adapter, RuntimeCompat, TokioAdapter};
 use compio_driver::op::Asyncify;
 use compio_net::UdpSocket;
 use compio_runtime::Runtime;
@@ -108,4 +108,28 @@ async fn first_op() {
     tokio::time::timeout(TIMEOUT, runtime().execute(future))
         .await
         .expect("the blocking op is not handled");
+}
+
+/// The timeout is 0 if the milliseconds are truncated to 32 bits.
+#[tokio::test]
+async fn long_timeout() {
+    let adapter = TokioAdapter::new(Runtime::new().unwrap()).unwrap();
+    adapter.poll_with(Some(Duration::ZERO));
+    adapter.clear().unwrap();
+    adapter.flush();
+    let wait = async {
+        // Skip the notifications of the initialization.
+        while adapter
+            .wait(Some(Duration::from_millis(1 << 32)))
+            .await
+            .is_ok()
+        {
+            adapter.clear().unwrap();
+            adapter.poll_with(Some(Duration::ZERO));
+            adapter.flush();
+        }
+    };
+    tokio::time::timeout(Duration::from_millis(200), wait)
+        .await
+        .expect_err("the adapter doesn't wait");
 }

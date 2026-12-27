@@ -1,6 +1,9 @@
-//! The timeouts may be too long for `Instant`.
+//! The timeouts may be too long for the types of the kernel or for `Instant`.
 
-use std::{net::UdpSocket, time::Duration};
+use std::{
+    net::UdpSocket,
+    time::{Duration, Instant},
+};
 
 use compio_buf::BufResult;
 #[cfg(unix)]
@@ -8,6 +11,34 @@ use compio_driver::op::{Interest, PollOnce};
 #[cfg(windows)]
 use compio_driver::op::{RecvFlags, RecvFrom};
 use compio_driver::{AsRawFd, Proactor, SharedFd, op::Asyncify};
+
+#[test]
+fn long_poll_timeout() {
+    const DELAY: Duration = Duration::from_millis(200);
+
+    for timeout in [
+        // The milliseconds are 0 and 1 if they are truncated to 32 bits.
+        Duration::from_millis(1 << 32),
+        Duration::from_millis((1 << 32) + 1),
+        // The seconds are negative if they are converted to `i64`.
+        Duration::MAX,
+    ] {
+        let mut driver = Proactor::new().unwrap();
+        // Handle the notifications of the initialization.
+        driver.poll(Some(Duration::ZERO)).ok();
+
+        let waker = driver.waker();
+        let start = Instant::now();
+        let thread = std::thread::spawn(move || {
+            std::thread::sleep(DELAY);
+            waker.wake();
+        });
+        // Some drivers report a timeout if they are only woken.
+        driver.poll(Some(timeout)).ok();
+        assert!(start.elapsed() >= DELAY / 2, "the driver doesn't wait");
+        thread.join().unwrap();
+    }
+}
 
 #[test]
 fn long_drop_timeout() {

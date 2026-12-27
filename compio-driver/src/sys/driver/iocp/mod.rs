@@ -237,7 +237,11 @@ impl Driver {
         let notify = &self.notify.overlapped as *const Overlapped;
 
         loop {
-            let entries = self.notify.port.poll(Some(timeout))?;
+            let entries = match self.notify.port.poll(Some(timeout)) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == io::ErrorKind::TimedOut => return Ok(()),
+                Err(e) => return Err(e),
+            };
             // In per-thread IOCP, a whole batch can be forwarded to other
             // drivers. Use the upper bound to keep draining for local
             // completions.

@@ -20,10 +20,8 @@ impl Notifier {
 
     /// IOPOLL rings cannot arm `PollAdd` on the eventfd.
     pub fn wait(&self, timeout: Option<Duration>) -> io::Result<()> {
-        let timeout = timeout
-            .map(Timespec::try_from)
-            .transpose()
-            .map_err(|_| io::ErrorKind::InvalidInput)?;
+        // Wait without a timeout if it is too long to be represented.
+        let timeout = timeout.and_then(|timeout| Timespec::try_from(timeout).ok());
         let mut fds = [PollFd::new(self, PollFlags::IN)];
         if poll(&mut fds, timeout.as_ref())? == 0 {
             return Err(io::ErrorKind::TimedOut.into());
