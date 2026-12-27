@@ -766,3 +766,20 @@ fn buf_writer_fill_buf_does_not_implicitly_flush_buffer() {
         assert_eq!(inner.flush_count, 0);
     })
 }
+
+/// Like the other writers, flushing also flushes the inner writer, but filling
+/// the buffer doesn't.
+#[test]
+fn buf_writer_flushes_inner_writer() {
+    block_on(async {
+        let inner = BufWriter::with_capacity(64, DuplexRecorder::new([]));
+        let mut writer = BufWriter::with_capacity(16, inner);
+
+        writer.write_all([1u8; 40]).await.unwrap();
+        writer.flush().await.unwrap();
+
+        let inner = writer.into_inner().into_inner();
+        assert_eq!(inner.written, [1u8; 40]);
+        assert_eq!(inner.flush_count, 1);
+    })
+}

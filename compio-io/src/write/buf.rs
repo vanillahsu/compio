@@ -56,7 +56,7 @@ impl<W> BufWriter<W> {
 impl<W: AsyncWrite> BufWriter<W> {
     async fn flush_if_needed(&mut self) -> IoResult<()> {
         if self.buf.need_flush() {
-            self.flush().await?;
+            self.buf.flush_to(&mut self.writer).await?;
         }
         Ok(())
     }
@@ -113,8 +113,7 @@ impl<W: AsyncWrite> AsyncWrite for BufWriter<W> {
         let Self { writer, buf } = self;
 
         buf.flush_to(writer).await?;
-
-        Ok(())
+        writer.flush().await
     }
 
     async fn shutdown(&mut self) -> IoResult<()> {

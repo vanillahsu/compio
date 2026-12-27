@@ -171,9 +171,12 @@ where
                 this.write_state.start_flush();
                 this.write_state.poll_sink(cx).map_err(C::Error::from)
             }
-            State::Writing(_) | State::Flushing(_) => {
+            State::Writing(_) => {
+                ready!(this.write_state.poll_sink(cx))?;
+                this.write_state.start_flush();
                 this.write_state.poll_sink(cx).map_err(C::Error::from)
             }
+            State::Flushing(_) => this.write_state.poll_sink(cx).map_err(C::Error::from),
             State::Closing(_) => unreachable!("`Framed` is closing, cannot flush"),
         }
     }
@@ -183,12 +186,11 @@ where
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Result<(), Self::Error>> {
         let this = self.get_mut();
-        match &mut this.write_state {
-            state @ State::Idle(_) => {
-                state.start_close();
-                state.poll_sink(cx).map_err(C::Error::from)
-            }
-            _ => this.write_state.poll_sink(cx).map_err(C::Error::from),
+        if !matches!(this.write_state, State::Closing(_)) {
+            // Finish the pending write or flush first.
+            ready!(this.write_state.poll_sink(cx))?;
+            this.write_state.start_close();
         }
+        this.write_state.poll_sink(cx).map_err(C::Error::from)
     }
 }

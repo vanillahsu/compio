@@ -4,9 +4,11 @@ use std::{
     rc::Rc,
 };
 
-use compio_buf::{BufResult, IoBuf, IoBufMut, IoBufMutExt, arrayvec::ArrayVec, bytes::Bytes};
+use compio_buf::{
+    BufResult, IoBuf, IoBufExt, IoBufMut, IoBufMutExt, arrayvec::ArrayVec, bytes::Bytes,
+};
 use compio_io::{
-    AsyncRead, AsyncReadAt, AsyncWrite, AsyncWriteAt, BufReader,
+    AsyncRead, AsyncReadAt, AsyncWrite, AsyncWriteAt, BufReader, BufWriter,
     framed::{
         Framed,
         codec::{bytes::BytesCodec, serde_json::SerdeJsonCodec},
@@ -131,10 +133,46 @@ fn test_bytes_framed() {
 #[derive(Default)]
 struct Log {
     max_capacity: usize,
+    written: Vec<u8>,
+    flushes: usize,
+    shutdowns: usize,
 }
 
 #[derive(Default, Clone)]
 struct Recorder(Rc<RefCell<Log>>);
+
+impl AsyncWrite for Recorder {
+    async fn write<T: IoBuf>(&mut self, buf: T) -> BufResult<usize, T> {
+        // Pending once, so that the sink has to wait for the write.
+        yield_once().await;
+        self.0.borrow_mut().written.extend_from_slice(buf.as_init());
+        BufResult(Ok(buf.buf_len()), buf)
+    }
+
+    async fn flush(&mut self) -> io::Result<()> {
+        yield_once().await;
+        self.0.borrow_mut().flushes += 1;
+        Ok(())
+    }
+
+    async fn shutdown(&mut self) -> io::Result<()> {
+        yield_once().await;
+        self.0.borrow_mut().shutdowns += 1;
+        Ok(())
+    }
+}
+
+async fn yield_once() {
+    let mut yielded = false;
+    std::future::poll_fn(|cx| {
+        if std::mem::replace(&mut yielded, true) {
+            return std::task::Poll::Ready(());
+        }
+        cx.waker().wake_by_ref();
+        std::task::Poll::Pending
+    })
+    .await
+}
 
 /// A stream which is never drained, so the reads end inside of the frames.
 struct BusyReader {
@@ -183,6 +221,48 @@ fn read_buffer_is_reused() {
         let max_capacity = log.0.borrow().max_capacity;
         assert!(max_capacity <= 512 * 1024, "{max_capacity}");
     }
+}
+
+#[test]
+fn send_flushes_and_close_shuts_down() {
+    let log = Recorder::default();
+    let mut framed = bytes_framed().with_writer(log.clone());
+    block_on(async {
+        framed.send(Bytes::from_static(b"a")).await.unwrap();
+        assert_eq!(log.0.borrow().flushes, 1);
+        assert_eq!(log.0.borrow().shutdowns, 0);
+        // The write is pending when it is closed.
+        framed.feed(Bytes::from_static(b"b")).await.unwrap();
+        framed.close().await.unwrap();
+    });
+    assert_eq!(log.0.borrow().written, b"\0\0\0\x01a\0\0\0\x01b");
+    assert_eq!(log.0.borrow().shutdowns, 1);
+}
+
+#[test]
+fn close_unused() {
+    let log = Recorder::default();
+    let mut framed = bytes_framed().with_writer(log.clone());
+    block_on(framed.close()).unwrap();
+    assert_eq!(log.0.borrow().shutdowns, 1);
+}
+
+#[test]
+fn forward_shuts_down() {
+    let log = Recorder::default();
+    let framed = bytes_framed().with_writer(log.clone());
+    let items = [Ok(Bytes::from_static(b"a")), Ok(Bytes::from_static(b"b"))];
+    block_on(futures_util::stream::iter(items).forward(framed)).unwrap();
+    assert_eq!(log.0.borrow().written.len(), 10);
+    assert_eq!(log.0.borrow().shutdowns, 1);
+}
+
+#[test]
+fn send_with_buf_writer() {
+    let log = Recorder::default();
+    let mut framed = bytes_framed().with_writer(BufWriter::new(log.clone()));
+    block_on(framed.send(Bytes::from_static(b"hello"))).unwrap();
+    assert_eq!(log.0.borrow().written, b"\0\0\0\x05hello");
 }
 
 /// A buffer which cannot grow is also reused.
