@@ -204,6 +204,10 @@ pub(crate) struct Driver {
     events: Vec<libc::kevent>,
     /// The index of the first event in `events` that is not dispatched.
     next_event: usize,
+    /// Whether the kernel may have more events, although nothing tells it. The
+    /// caller of [`Driver::flush`] may have consumed the readiness of the fd
+    /// before a poll which didn't ask the kernel for events.
+    recheck: bool,
     slots: Vec<FdSlot>,
     pool: AsyncifyPool<CompletionQueue>,
     cancelled: Vec<Entry>,
@@ -258,6 +262,7 @@ impl Driver {
             changes: Vec::with_capacity(cap),
             events: Vec::with_capacity(cap),
             next_event: 0,
+            recheck: false,
             slots: Vec::new(),
             pool,
             cancelled: Vec::new(),
@@ -502,7 +507,7 @@ impl Driver {
         // Pending completions don't make the fd of the driver readable.
         need_poll |= !self.cancelled.is_empty() || self.pool.has_completed();
         // Reset the flag at last, as failed ops may have woken the driver.
-        self.notify.reset() || need_poll
+        self.notify.reset() || need_poll || self.recheck
     }
 
     /// Returns false if some of the changes are not registered, and the driver
@@ -826,6 +831,7 @@ impl Driver {
 
     pub fn poll(&mut self, mut timeout: Option<Duration>) -> io::Result<()> {
         if self.has_events() {
+            self.recheck = true;
             self.poll_completed();
             self.dispatch_events();
             self.notify.set_awake();
@@ -839,7 +845,11 @@ impl Driver {
             timeout = Some(Duration::ZERO);
         }
 
+        // Ask again if the call fails, or if there was no place for more
+        // events.
+        self.recheck = true;
         let res = self.kevent(timeout);
+        self.recheck = res.is_err() || self.events.len() == self.events.capacity();
         self.notify.set_awake();
         let interrupted = match res {
             Ok(()) => false,

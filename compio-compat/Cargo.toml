@@ -26,12 +26,17 @@ windows-threading = "0.101.0"
 rustix = { workspace = true, features = ["event", "io_uring"] }
 
 [target.'cfg(unix)'.dependencies]
-tokio = { workspace = true, optional = true, features = ["net", "time"] }
+tokio = { workspace = true, optional = true, features = [
+    "net",
+    "rt",
+    "time",
+] }
 
 async-io = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
 
 [dev-dependencies]
+compio-runtime = { workspace = true, features = ["time"] }
 compio-fs = { workspace = true }
 compio-net = { workspace = true }
 compio-io = { workspace = true }
@@ -56,6 +61,10 @@ futures = ["dep:async-io", "dep:futures-util"]
 
 # Instrumentation for `tokio-console`. See `compio_runtime::console`.
 console = ["compio-runtime/console"]
+
+[[test]]
+name = "burst"
+required-features = ["tokio"]
 
 [[test]]
 name = "net"

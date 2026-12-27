@@ -1,4 +1,4 @@
-use std::{io, ops::Deref, time::Duration};
+use std::{future::poll_fn, io, ops::Deref, pin::pin, task::Poll, time::Duration};
 
 use compio_runtime::Runtime;
 use tokio::io::{Interest, unix::AsyncFd};
@@ -16,6 +16,20 @@ impl Adapter for TokioAdapter {
     }
 
     async fn wait(&self, timeout: Option<Duration>) -> io::Result<()> {
+        // The timer of tokio waits for a millisecond at least. Give way to other
+        // tasks only once instead. `io_uring` still uses the timer, as it always
+        // needs to be polled with `IOPOLL`.
+        if timeout == Some(Duration::ZERO) && !self.driver_type().is_iouring() {
+            // It also lets tokio poll its own driver.
+            tokio::task::yield_now().await;
+            let mut fut = pin!(self.0.readable());
+            let guard = poll_fn(|cx| Poll::Ready(fut.as_mut().poll(cx))).await;
+            if let Poll::Ready(guard) = guard {
+                guard?.clear_ready();
+            }
+            return Ok(());
+        }
+
         let fut = self.0.readable();
         let mut guard = if let Some(timeout) = timeout {
             tokio::time::timeout(timeout, fut).await??
