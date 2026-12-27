@@ -152,10 +152,13 @@ impl Interval {
             self.start
         } else {
             let now = super::now();
-            let next = now + self.period
-                - Duration::from_nanos(
-                    ((now - self.start).as_nanos() % self.period.as_nanos()) as _,
-                );
+            let elapsed = (now - self.start).as_nanos() % self.period.as_nanos();
+            // It is less than the period.
+            let elapsed = Duration::new(
+                (elapsed / 1_000_000_000) as _,
+                (elapsed % 1_000_000_000) as _,
+            );
+            let next = super::deadline(now, self.period - elapsed);
             sleep_until(next).await;
             next
         }

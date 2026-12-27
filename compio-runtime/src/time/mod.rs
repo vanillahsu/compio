@@ -18,6 +18,16 @@ pub(crate) fn now() -> Instant {
         .unwrap_or_else(|_| Instant::from_std(Timer::System.now()))
 }
 
+/// The time `duration` after `now`. If it is too long to be represented, it is
+/// far in the future.
+fn deadline(now: Instant, duration: Duration) -> Instant {
+    /// About 30 years.
+    const FAR_FUTURE: Duration = Duration::from_secs(86400 * 365 * 30);
+
+    now.checked_add(duration)
+        .unwrap_or_else(|| now + FAR_FUTURE)
+}
+
 /// Error returned by [`timeout`] or [`timeout_at`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Elapsed(());
@@ -56,7 +66,7 @@ impl Error for Elapsed {}
 ///
 /// Panic if not running under a `Runtime`.
 pub fn sleep(duration: Duration) -> Sleep {
-    Sleep::new(now() + duration)
+    Sleep::new(deadline(now(), duration))
 }
 
 /// Waits until `deadline` is reached.
@@ -95,7 +105,7 @@ pub fn sleep_until(deadline: impl Into<Instant>) -> Sleep {
 ///
 /// Panic if not running under a `Runtime`.
 pub fn timeout<F: Future>(duration: Duration, future: F) -> Timeout<F> {
-    Timeout::new(now() + duration, future)
+    Timeout::new(deadline(now(), duration), future)
 }
 
 /// Require a [`Future`] to complete before the specified instant in time.
