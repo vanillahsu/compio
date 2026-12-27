@@ -1,6 +1,12 @@
 use std::{io, ops::Deref};
 
 use compio_buf::{BufResult, IntoInner, IoBuf, IoBufMut};
+#[cfg(any(
+    target_vendor = "apple",
+    target_os = "freebsd",
+    target_os = "dragonfly"
+))]
+use compio_driver::op::ReadWait;
 use compio_driver::{
     AsFd, AsRawFd, BorrowedFd, BufferRef, RawFd, SharedFd, ToSharedFd,
     op::{BufResultExt, Read, ReadManaged, ReadMulti, ResultTakeBuffer, Write},
@@ -21,18 +27,61 @@ mod windows;
 #[cfg(unix)]
 mod unix;
 
+/// `kqueue` doesn't report the end of regular files and `/dev/null`, so a read
+/// would wait forever.
+#[cfg(any(
+    target_vendor = "apple",
+    target_os = "freebsd",
+    target_os = "dragonfly"
+))]
+fn read_wait(fd: BorrowedFd<'_>) -> ReadWait {
+    use rustix::fs::{FileType, fstat, stat};
+
+    let Ok(st) = fstat(fd) else {
+        return ReadWait::Readable;
+    };
+    match FileType::from_raw_mode(st.st_mode) {
+        FileType::RegularFile => ReadWait::Writable,
+        FileType::CharacterDevice
+            if stat("/dev/null").is_ok_and(|null| null.st_rdev == st.st_rdev) =>
+        {
+            ReadWait::None
+        }
+        _ => ReadWait::Readable,
+    }
+}
+
+/// Set the way to wait for `fd` if there is a choice.
+macro_rules! read_op {
+    ($fd:expr, $op:expr) => {{
+        let op = $op;
+        #[cfg(any(
+            target_vendor = "apple",
+            target_os = "freebsd",
+            target_os = "dragonfly"
+        ))]
+        let op = op.with_wait($fd.read_wait);
+        op
+    }};
+}
+
 /// Providing implementations for [`AsyncRead`] and [`AsyncWrite`].
 #[derive(Debug)]
 pub struct AsyncFd<T: AsFd> {
     inner: Attacher<T>,
+    /// See [`read_wait`].
+    #[cfg(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "dragonfly"
+    ))]
+    read_wait: ReadWait,
 }
 
 impl<T: AsFd> AsyncFd<T> {
     /// Create [`AsyncFd`] and attach the source to the current runtime.
     pub fn new(source: T) -> io::Result<Self> {
-        Ok(Self {
-            inner: Attacher::new(source)?,
-        })
+        Ok(Self::from_attacher(Attacher::new(source)?))
     }
 
     /// Create [`AsyncFd`] without attaching the source.
@@ -42,8 +91,18 @@ impl<T: AsFd> AsyncFd<T> {
     /// * The user should handle the attachment correctly.
     /// * `T` should be an owned fd.
     pub unsafe fn new_unchecked(source: T) -> Self {
+        Self::from_attacher(unsafe { Attacher::new_unchecked(source) })
+    }
+
+    fn from_attacher(inner: Attacher<T>) -> Self {
         Self {
-            inner: unsafe { Attacher::new_unchecked(source) },
+            #[cfg(any(
+                target_vendor = "apple",
+                target_os = "freebsd",
+                target_os = "dragonfly"
+            ))]
+            read_wait: read_wait(inner.as_fd()),
+            inner,
         }
     }
 }
@@ -64,7 +123,7 @@ impl<T: AsFd + 'static> AsyncRead for AsyncFd<T> {
 impl<T: AsFd + 'static> AsyncRead for &AsyncFd<T> {
     async fn read<B: IoBufMut>(&mut self, buf: B) -> BufResult<usize, B> {
         let fd = self.inner.to_shared_fd();
-        let op = Read::new(fd, buf);
+        let op = read_op!(self, Read::new(fd, buf));
         let res = crate::submit(op).await.into_inner();
         unsafe { res.map_advanced() }
     }
@@ -74,7 +133,7 @@ impl<T: AsFd + 'static> AsyncRead for &AsyncFd<T> {
         use compio_driver::op::VecBufResultExt;
 
         let fd = self.inner.to_shared_fd();
-        let op = ReadVectored::new(fd, buf);
+        let op = read_op!(self, ReadVectored::new(fd, buf));
         let res = crate::submit(op).await.into_inner();
         unsafe { res.map_vec_advanced() }
     }
@@ -94,7 +153,7 @@ impl<T: AsFd + 'static> AsyncReadManaged for &AsyncFd<T> {
     async fn read_managed(&mut self, len: usize) -> io::Result<Option<Self::Buffer>> {
         let runtime = Runtime::current();
         let fd = self.to_shared_fd();
-        let op = ReadManaged::new(fd, &runtime.buffer_pool()?, len)?;
+        let op = read_op!(self, ReadManaged::new(fd, &runtime.buffer_pool()?, len)?);
         let res = runtime.submit(op).await;
         unsafe { res.take_buffer() }
     }
@@ -105,33 +164,30 @@ impl<T: AsFd + 'static> AsyncFd<T> {
     /// mutably.
     #[doc(hidden)]
     pub fn read_multi_shared(&self, len: usize) -> impl Stream<Item = io::Result<BufferRef>> {
-        let fd = self.to_shared_fd();
-        read_multi(fd, len)
+        read_multi(self.clone(), len)
     }
 }
 
 impl<T: AsFd + 'static> AsyncReadMulti for AsyncFd<T> {
     fn read_multi(&mut self, len: usize) -> impl Stream<Item = io::Result<Self::Buffer>> {
-        let fd = self.to_shared_fd();
-        read_multi(fd, len)
+        read_multi(self.clone(), len)
     }
 }
 
 impl<T: AsFd + 'static> AsyncReadMulti for &AsyncFd<T> {
     fn read_multi(&mut self, len: usize) -> impl Stream<Item = io::Result<Self::Buffer>> {
-        let fd = self.to_shared_fd();
-        read_multi(fd, len)
+        read_multi(self.clone(), len)
     }
 }
 
 fn read_multi<T: AsFd + 'static>(
-    fd: SharedFd<T>,
+    fd: AsyncFd<T>,
     len: usize,
 ) -> impl Stream<Item = io::Result<BufferRef>> {
     let runtime = Runtime::current();
     SubmitMultiStream::new(move || {
         let pool = runtime.buffer_pool()?;
-        let op = ReadMulti::new(fd.clone(), &pool, len)?;
+        let op = read_op!(fd, ReadMulti::new(fd.to_shared_fd(), &pool, len)?);
         Ok(runtime.submit_multi(op).into_managed(pool))
     })
 }
@@ -212,6 +268,12 @@ impl<T: AsFd> Clone for AsyncFd<T> {
     fn clone(&self) -> Self {
         Self {
             inner: self.inner.clone(),
+            #[cfg(any(
+                target_vendor = "apple",
+                target_os = "freebsd",
+                target_os = "dragonfly"
+            ))]
+            read_wait: self.read_wait,
         }
     }
 }

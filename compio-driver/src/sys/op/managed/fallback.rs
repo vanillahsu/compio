@@ -4,6 +4,8 @@ use compio_buf::{IntoInner, IoBuf, IoBufMut, SetLenExt};
 use rustix::net::{RecvFlags, ReturnFlags};
 use socket2::SockAddr;
 
+#[cfg(kqueue)]
+use crate::sys::op::ReadWait;
 use crate::{
     AsFd, BufferPool, BufferRef,
     op::{RecvMsg, TakeBuffer},
@@ -43,6 +45,13 @@ impl<S> ReadManaged<S> {
         Ok(Self {
             op: Read::new(fd, pool.pop()?.with_capacity(len)),
         })
+    }
+
+    /// Set the way to wait for the file, see [`ReadWait`].
+    #[cfg(kqueue)]
+    pub fn with_wait(mut self, wait: ReadWait) -> Self {
+        self.op.wait = wait;
+        self
     }
 }
 

@@ -127,12 +127,26 @@ impl<T: IoVectoredBuf, S> IntoInner for WriteVectoredAt<T, S> {
 pub struct ReadVectored<T: IoVectoredBufMut, S> {
     pub(crate) fd: S,
     pub(crate) buffer: T,
+    #[cfg(kqueue)]
+    pub(crate) wait: ReadWait,
 }
 
 impl<T: IoVectoredBufMut, S> ReadVectored<T, S> {
     /// Create [`ReadVectored`].
     pub fn new(fd: S, buffer: T) -> Self {
-        Self { fd, buffer }
+        Self {
+            fd,
+            buffer,
+            #[cfg(kqueue)]
+            wait: ReadWait::Readable,
+        }
+    }
+
+    /// Set the way to wait for the file, see [`ReadWait`].
+    #[cfg(kqueue)]
+    pub fn with_wait(mut self, wait: ReadWait) -> Self {
+        self.wait = wait;
+        self
     }
 }
 

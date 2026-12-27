@@ -97,6 +97,12 @@ unsafe impl<T: IoBufMut, S: AsFd> OpCode for Read<T, S> {
     type Control = ();
 
     fn pre_submit(&mut self, _: &mut Self::Control) -> io::Result<Decision> {
+        #[cfg(kqueue)]
+        return decide_read(self.fd.as_fd(), self.wait, || {
+            // SAFETY: The kernel only writes initialized bytes.
+            Ok(read(self.fd.as_fd(), unsafe { self.buffer.as_uninit() }).map(|(init, _)| init.len())?)
+        });
+        #[cfg(not(kqueue))]
         Ok(Decision::wait_readable(self.fd.as_fd().as_raw_fd()))
     }
 
@@ -119,7 +125,13 @@ unsafe impl<T: IoVectoredBufMut, S: AsFd> OpCode for ReadVectored<T, S> {
         ctrl.slices = self.buffer.sys_slices_mut();
     }
 
-    fn pre_submit(&mut self, _: &mut Self::Control) -> io::Result<Decision> {
+    #[cfg_attr(not(kqueue), allow(unused_variables))]
+    fn pre_submit(&mut self, control: &mut Self::Control) -> io::Result<Decision> {
+        #[cfg(kqueue)]
+        return decide_read(self.fd.as_fd(), self.wait, || {
+            Ok(readv(self.fd.as_fd(), control.io_slices_mut())?)
+        });
+        #[cfg(not(kqueue))]
         Ok(Decision::wait_readable(self.fd.as_fd().as_raw_fd()))
     }
 
@@ -129,6 +141,19 @@ unsafe impl<T: IoVectoredBufMut, S: AsFd> OpCode for ReadVectored<T, S> {
 
     fn operate(&mut self, control: &mut Self::Control) -> Poll<io::Result<usize>> {
         poll_io(|| readv(self.fd.as_fd(), control.io_slices_mut()))
+    }
+}
+
+#[cfg(kqueue)]
+fn decide_read(
+    fd: BorrowedFd<'_>,
+    wait: ReadWait,
+    read: impl FnMut() -> io::Result<usize>,
+) -> io::Result<Decision> {
+    match wait {
+        ReadWait::Readable => Ok(Decision::wait_readable(fd.as_raw_fd())),
+        ReadWait::Writable => Ok(Decision::wait_writable(fd.as_raw_fd())),
+        ReadWait::None => decide(fd.as_raw_fd(), Interest::Readable, read),
     }
 }
 
