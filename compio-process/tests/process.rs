@@ -233,3 +233,43 @@ mod stdin {
         assert!(child.wait().await.unwrap().success());
     }
 }
+
+/// `cat` exits only if its stdin is closed.
+#[cfg(unix)]
+#[compio_macros::test]
+async fn wait_closes_stdin() {
+    use compio_io::AsyncWriteExt;
+
+    let mut child = Command::new("cat")
+        .stdin(Stdio::piped())
+        .unwrap()
+        .stdout(Stdio::null())
+        .unwrap()
+        .spawn()
+        .unwrap();
+    let stdin = child.stdin.as_mut().unwrap();
+    stdin.write_all("hello stdin").await.unwrap();
+
+    let status = child.wait().await.unwrap();
+    assert!(status.success());
+}
+
+#[cfg(unix)]
+#[compio_macros::test]
+async fn wait_with_output_closes_stdin() {
+    use compio_io::AsyncWriteExt;
+
+    let mut child = Command::new("cat")
+        .stdin(Stdio::piped())
+        .unwrap()
+        .stdout(Stdio::piped())
+        .unwrap()
+        .spawn()
+        .unwrap();
+    let stdin = child.stdin.as_mut().unwrap();
+    stdin.write_all("hello stdin").await.unwrap();
+
+    let output = child.wait_with_output().await.unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"hello stdin");
+}

@@ -63,18 +63,24 @@ use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 /// to be changed (for example, by adding arguments) prior to spawning:
 ///
 /// ```
+/// use std::process::Stdio;
+///
 /// use compio_process::Command;
 ///
 /// # compio_runtime::Runtime::new().unwrap().block_on(async move {
 /// let output = if cfg!(windows) {
 ///     Command::new("cmd")
 ///         .args(["/C", "echo hello"])
+///         .stdout(Stdio::piped())
+///         .unwrap()
 ///         .output()
 ///         .await
 ///         .expect("failed to execute process")
 /// } else {
 ///     Command::new("sh")
 ///         .args(["-c", "echo hello"])
+///         .stdout(Stdio::piped())
+///         .unwrap()
 ///         .output()
 ///         .await
 ///         .expect("failed to execute process")
@@ -88,11 +94,17 @@ use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 /// change the command without needing to immediately spawn the process.
 ///
 /// ```no_run
+/// use std::process::Stdio;
+///
 /// use compio_process::Command;
 ///
 /// # compio_runtime::Runtime::new().unwrap().block_on(async move {
 /// let mut echo_hello = Command::new("sh");
-/// echo_hello.arg("-c").arg("echo hello");
+/// echo_hello
+///     .arg("-c")
+///     .arg("echo hello")
+///     .stdout(Stdio::piped())
+///     .unwrap();
 /// let hello_1 = echo_hello
 ///     .output()
 ///     .await
@@ -273,6 +285,11 @@ impl Command {
 
     /// Executes the command as a child process, waiting for it to finish and
     /// collecting all of its output.
+    ///
+    /// By default, `stdout` and `stderr` are inherited from the parent process
+    /// and will not be captured. Configure them with [`Command::stdout`] and
+    /// [`Command::stderr`] (for example, [`process::Stdio::piped`]) to capture
+    /// output in the returned [`process::Output`].
     pub async fn output(&mut self) -> io::Result<process::Output> {
         let child = self.spawn()?;
         child.wait_with_output().await
@@ -391,13 +408,29 @@ impl Child {
     /// exited with. This function will consume the child. To get the output,
     /// either take `stdout` and `stderr` out before calling it, or call
     /// [`Child::wait_with_output`].
-    pub async fn wait(self) -> io::Result<process::ExitStatus> {
+    ///
+    /// The `stdin` handle to the child process, if any, will be closed before
+    /// waiting, so that the child does not block waiting for input from the
+    /// parent.
+    pub async fn wait(mut self) -> io::Result<process::ExitStatus> {
+        drop(self.stdin.take());
         sys::child_wait(self.child).await
     }
 
     /// Simultaneously waits for the child to exit and collect all remaining
-    /// output on the stdout/stderr handles, returning an Output instance.
+    /// output on the stdout/stderr handles, returning a [`process::Output`]
+    /// instance.
+    ///
+    /// The `stdin` handle to the child process, if any, will be closed before
+    /// waiting. This helps avoid deadlock: it ensures that the child does not
+    /// block waiting for input from the parent, while the parent waits for the
+    /// child to exit.
+    ///
+    /// Note that `stdout` and `stderr` are only collected if they were
+    /// configured (for example, with [`process::Stdio::piped`]) when spawning
+    /// the child.
     pub async fn wait_with_output(mut self) -> io::Result<process::Output> {
+        drop(self.stdin.take());
         let status = sys::child_wait(self.child);
         let stdout = if let Some(stdout) = &mut self.stdout {
             Either::Left(stdout.read_to_end(vec![]))
