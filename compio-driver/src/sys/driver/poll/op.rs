@@ -20,6 +20,11 @@ pub enum Decision {
     Completed(usize),
     /// Async operation, needs to submit
     Wait(Multi<WaitArg>),
+    /// The same as [`Decision::Wait`], but call [`OpCode::operate`] first if no
+    /// other operation waits for the same fd and interest.
+    #[cfg(kqueue)]
+    #[doc(hidden)]
+    TryInOrder(WaitArg),
     /// Blocking operation, needs to be spawned in another thread
     Blocking,
     /// AIO operation, needs to be spawned to the kernel.

@@ -18,6 +18,27 @@ where
     }
 }
 
+/// The events reported by `poll()` now, including errors.
+pub fn poll_events(fd: RawFd, interest: Interest) -> i16 {
+    let events = match interest {
+        Interest::Readable => libc::POLLIN,
+        Interest::Writable => libc::POLLOUT,
+    };
+    let mut pollfd = libc::pollfd {
+        fd,
+        events,
+        revents: 0,
+    };
+    // SAFETY: There is only one valid `pollfd`.
+    let res = unsafe { libc::poll(&mut pollfd, 1, 0) };
+    if res > 0 { pollfd.revents } else { 0 }
+}
+
+/// Whether the fd is ready now.
+pub fn is_ready(fd: RawFd, interest: Interest) -> bool {
+    poll_events(fd, interest) & !libc::POLLNVAL != 0
+}
+
 #[derive(Debug)]
 pub(in crate::sys) struct Track {
     pub arg: WaitArg,

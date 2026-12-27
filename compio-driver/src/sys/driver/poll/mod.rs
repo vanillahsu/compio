@@ -4,7 +4,7 @@ pub use op::*;
 #[cfg(kqueue)]
 mod kqueue;
 #[cfg(kqueue)]
-pub(crate) use kqueue::Driver;
+pub(crate) use kqueue::{Driver, write_space};
 
 #[cfg(not(kqueue))]
 mod polling_impl {

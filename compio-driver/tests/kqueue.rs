@@ -697,16 +697,77 @@ fn write_to_full_pipe() {
     assert_eq!(res.0.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
 }
 
-/// A write to a blocking pipe should never block the driver.
+/// A write to a blocking pipe should never block the driver. It's only tried
+/// first if there is enough space.
 #[test]
 fn write_to_blocking_pipe() {
     let mut driver = Proactor::new().unwrap();
     let (mut r, w) = pipe(false);
-    let key = submit(&mut driver, WriteOp::new(w.clone(), vec![0; 4]));
-    assert_eq!(wait(&mut driver, key).unwrap(), 4);
-    let key = submit(&mut driver, WriteVectored::new(w, [vec![0; 2], vec![0; 2]]));
-    assert_eq!(wait(&mut driver, key).unwrap(), 4);
-    r.read_exact(&mut [0; 8]).unwrap();
+    let mut written = 0;
+    let key = loop {
+        match driver.push(WriteOp::new(w.clone(), vec![0; 512])) {
+            PushEntry::Ready(BufResult(res, _)) => written += res.unwrap(),
+            // It may also wait because of too many ops completed before.
+            PushEntry::Pending(key) => {
+                poll_now(&mut driver);
+                match driver.pop(key) {
+                    PushEntry::Ready(BufResult(res, _)) => written += res.unwrap(),
+                    PushEntry::Pending(key) => break key,
+                }
+            }
+        }
+    };
+    assert!(written > 0);
+    let vectored = submit(
+        &mut driver,
+        WriteVectored::new(w.clone(), [vec![0; 256], vec![0; 256]]),
+    );
+    r.read_exact(&mut vec![0; written]).unwrap();
+    assert_eq!(wait(&mut driver, key).unwrap(), 512);
+    assert_eq!(wait(&mut driver, vectored).unwrap(), 512);
+    r.read_exact(&mut [0; 1024]).unwrap();
+
+    let res = driver.push(WriteVectored::new(w, [vec![0; 2], vec![0; 2]]));
+    assert!(matches!(res, PushEntry::Ready(BufResult(Ok(4), _))));
+    r.read_exact(&mut [0; 4]).unwrap();
+}
+
+/// The driver should be polled from time to time even if every write succeeds
+/// immediately, or a task that keeps writing blocks the timers.
+#[test]
+fn write_to_blocking_pipe_yields() {
+    let mut driver = Proactor::new().unwrap();
+    let (mut r, w) = pipe(false);
+    for _ in 0..3 {
+        let mut ready = 0;
+        let key = loop {
+            match driver.push(WriteOp::new(w.clone(), vec![0; 4])) {
+                PushEntry::Ready(BufResult(res, _)) => assert_eq!(res.unwrap(), 4),
+                PushEntry::Pending(key) => break key,
+            }
+            r.read_exact(&mut [0; 4]).unwrap();
+            ready += 1;
+            assert!(ready < 1000, "it never waits");
+        };
+        assert!(ready > 0);
+        assert_eq!(wait(&mut driver, key).unwrap(), 4);
+        r.read_exact(&mut [0; 4]).unwrap();
+    }
+}
+
+/// A small write is tried first, but not before the ones submitted earlier.
+#[test]
+fn write_to_blocking_pipe_in_order() {
+    let mut driver = Proactor::new().unwrap();
+    let (mut r, w) = pipe(false);
+    let large = submit(&mut driver, WriteOp::new(w.clone(), vec![1; 5000]));
+    let small = submit(&mut driver, WriteOp::new(w, vec![2; 4]));
+    assert_eq!(wait(&mut driver, large).unwrap(), 5000);
+    assert_eq!(wait(&mut driver, small).unwrap(), 4);
+    let mut buf = [0; 5004];
+    r.read_exact(&mut buf).unwrap();
+    assert!(buf[..5000].iter().all(|b| *b == 1));
+    assert_eq!(buf[5000..], [2; 4]);
 }
 
 fn poll_now(driver: &mut Proactor) -> bool {

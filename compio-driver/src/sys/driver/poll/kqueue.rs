@@ -43,6 +43,11 @@ const MAX_DISARM_LOOKBACK: usize = 4;
 /// run at last, so leave the others to the next polls.
 const MAX_EVENTS_PER_POLL: usize = 16;
 
+/// The number of [`Decision::TryInOrder`] ops completed immediately before the
+/// next poll. A task that keeps writing never waits if the reader is fast, and
+/// neither timers nor other tasks could run.
+const MAX_INLINE_OPS: usize = 32;
+
 /// The longest timeout passed to the kernel. macOS rejects timeouts of `2^31`
 /// seconds and above, so anything longer than this waits without a timeout.
 const MAX_TIMEOUT: Duration = Duration::from_secs(100_000_000);
@@ -73,20 +78,43 @@ fn filter_of(interest: Interest) -> i16 {
     }
 }
 
-/// Whether the fd is ready now.
-fn is_ready(fd: RawFd, interest: Interest) -> bool {
-    let events = match interest {
-        Interest::Readable => libc::POLLIN,
-        Interest::Writable => libc::POLLOUT,
+/// The space reported by `EVFILT_WRITE`, or 0 if the fd is not writable now.
+pub(crate) fn write_space(fd: BorrowedFd<'_>) -> io::Result<usize> {
+    // Don't touch the registration in the kqueue of the driver.
+    let kq = syscall!(libc::kqueue())? as RawFd;
+    // SAFETY: it is just created.
+    let kq = unsafe { OwnedFd::from_raw_fd(kq) };
+    let change = make_kevent(
+        fd.as_raw_fd() as _,
+        libc::EVFILT_WRITE,
+        libc::EV_ADD | libc::EV_ONESHOT,
+        0,
+        std::ptr::null_mut(),
+    );
+    let mut ev = change;
+    let timeout = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
     };
-    let mut pollfd = libc::pollfd {
-        fd,
-        events,
-        revents: 0,
-    };
-    // SAFETY: There is only one valid `pollfd`.
-    let res = unsafe { libc::poll(&mut pollfd, 1, 0) };
-    res > 0 && pollfd.revents & (events | libc::POLLERR | libc::POLLHUP) != 0
+    let len = syscall!(libc::kevent(
+        kq.as_raw_fd(),
+        &change,
+        1,
+        &mut ev,
+        1,
+        &timeout
+    ))?;
+    if len == 0 {
+        return Ok(0);
+    }
+    if ev.flags & libc::EV_ERROR != 0 && ev.data != libc::EPIPE as _ {
+        return Err(io::Error::from_raw_os_error(ev.data as _));
+    }
+    if ev.flags & (libc::EV_ERROR | libc::EV_EOF) != 0 {
+        // The peer is closed, and a write fails immediately.
+        return Ok(usize::MAX);
+    }
+    Ok(ev.data as _)
 }
 
 /// Ops waiting for the same fd and interest, with an inline slot for the first
@@ -214,6 +242,9 @@ pub(crate) struct Driver {
     /// caller of [`Driver::flush`] may have consumed the readiness of the fd
     /// before a poll which didn't ask the kernel for events.
     recheck: bool,
+    /// The number of ops completed by [`Decision::TryInOrder`] since the last
+    /// poll.
+    inline_ops: usize,
     slots: Vec<FdSlot>,
     pool: AsyncifyPool<CompletionQueue>,
     cancelled: Vec<Entry>,
@@ -269,6 +300,7 @@ impl Driver {
             events: Vec::with_capacity(cap),
             next_event: 0,
             recheck: false,
+            inline_ops: 0,
             slots: Vec::new(),
             pool,
             cancelled: Vec::new(),
@@ -456,6 +488,20 @@ impl Driver {
                     self.submit_all(key, args, false);
                 }
                 Poll::Pending
+            }
+            Decision::TryInOrder(arg) => {
+                let idle = self
+                    .slots
+                    .get_mut(arg.fd as usize)
+                    .is_none_or(|slot| slot.queue(arg.interest).is_empty());
+                if idle
+                    && self.inline_ops < MAX_INLINE_OPS
+                    && let Poll::Ready(res) = key.borrow().carrier.operate()
+                {
+                    self.inline_ops += 1;
+                    return Poll::Ready(res);
+                }
+                self.submit(key, Decision::Wait(Multi::from_buf([arg])))
             }
             Decision::Completed(res) => Poll::Ready(Ok(res)),
             Decision::Blocking => {
@@ -836,6 +882,7 @@ impl Driver {
     }
 
     pub fn poll(&mut self, mut timeout: Option<Duration>) -> io::Result<()> {
+        self.inline_ops = 0;
         if self.has_events() {
             self.recheck = true;
             self.poll_completed();
