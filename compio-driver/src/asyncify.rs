@@ -367,7 +367,6 @@ impl AsyncifyPool<CompletionQueue> {
         });
     }
 
-    #[cfg(polling)]
     pub(crate) fn has_completed(&self) -> bool {
         !self.callback.receiver.is_empty()
     }

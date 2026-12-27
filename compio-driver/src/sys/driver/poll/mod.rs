@@ -387,7 +387,9 @@ mod polling_impl {
         }
 
         pub fn flush(&mut self) -> bool {
-            self.state.notify.reset()
+            // Pending completions don't make the fd of the driver readable.
+            let need_poll = !self.cancelled.is_empty() || self.pool.has_completed();
+            self.state.notify.reset() || need_poll
         }
 
         fn poll_completed(&mut self) -> bool {

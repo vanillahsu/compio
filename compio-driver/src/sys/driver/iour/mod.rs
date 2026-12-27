@@ -499,11 +499,35 @@ impl Driver {
         self.pool.submit(key, |op| op.carrier.call_blocking());
     }
 
+    /// Watch the eventfd of the notifier if it isn't watched.
+    fn push_notifier(&mut self) -> io::Result<()> {
+        if self.flags.contains(DriverFlags::NEED_PUSH_NOTIFIER) {
+            #[allow(clippy::useless_conversion)]
+            let entry = PollAdd::new(Fd(self.notifier.as_raw_fd()), libc::POLLIN as _)
+                .multi(true)
+                .build()
+                .user_data(Self::NOTIFY)
+                .into();
+            if self.push_entry(&entry)? {
+                self.poll_after_flush();
+            }
+            self.flags.remove(DriverFlags::NEED_PUSH_NOTIFIER);
+        }
+        Ok(())
+    }
+
     pub fn flush(&mut self) -> bool {
-        let succeed = self.submit_auto(Some(Duration::ZERO), false).is_ok();
+        // The caller may wait for the ring after that, even if the driver has
+        // never been polled.
+        let succeed = self.check_enabled().is_ok()
+            && self.push_notifier().is_ok()
+            && self.submit_auto(Some(Duration::ZERO), false).is_ok();
         // If submission failed, return true to let the driver wake up
         // immediately.
-        !succeed | self.notifier.reset() | self.inner.params().is_setup_iopoll()
+        let mut need_poll = !succeed | self.inner.params().is_setup_iopoll();
+        // The last poll may have consumed the wakeup of the thread pool.
+        need_poll |= self.pool.has_completed();
+        self.notifier.reset() | need_poll
     }
 
     fn needs_enter(&mut self, timeout: Option<Duration>, need_wait: bool) -> bool {
@@ -527,6 +551,11 @@ impl Driver {
         self.check_enabled()?;
 
         if self.pool.poll() {
+            // Also handle the entries in the completion queue. The caller may
+            // have been told about them already.
+            self.notifier.set_awake();
+            self.poll_entries();
+            self.notifier.set_awake();
             return Ok(());
         }
 
@@ -534,18 +563,7 @@ impl Driver {
 
         let need_wait = !self.notifier.reset();
 
-        if self.flags.contains(DriverFlags::NEED_PUSH_NOTIFIER) {
-            #[allow(clippy::useless_conversion)]
-            let entry = PollAdd::new(Fd(self.notifier.as_raw_fd()), libc::POLLIN as _)
-                .multi(true)
-                .build()
-                .user_data(Self::NOTIFY)
-                .into();
-            if self.push_entry(&entry)? {
-                self.poll_after_flush();
-            }
-            self.flags.remove(DriverFlags::NEED_PUSH_NOTIFIER);
-        }
+        self.push_notifier()?;
 
         if self.inner.params().is_setup_iopoll() {
             self.poll_iopoll(timeout, need_wait)?;

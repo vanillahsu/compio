@@ -36,6 +36,8 @@ async-io = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
 
 [dev-dependencies]
+compio-buf = { workspace = true }
+compio-driver = { workspace = true }
 compio-runtime = { workspace = true, features = ["time"] }
 compio-fs = { workspace = true }
 compio-net = { workspace = true }
@@ -61,6 +63,10 @@ futures = ["dep:async-io", "dep:futures-util"]
 
 # Instrumentation for `tokio-console`. See `compio_runtime::console`.
 console = ["compio-runtime/console"]
+
+[[test]]
+name = "blocking"
+required-features = ["tokio"]
 
 [[test]]
 name = "burst"

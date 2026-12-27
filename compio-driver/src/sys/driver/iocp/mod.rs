@@ -136,7 +136,9 @@ impl Driver {
     }
 
     pub fn flush(&mut self) -> bool {
-        self.notify.reset()
+        // The last poll may have consumed the wakeup of the thread pool.
+        let need_poll = self.pool.has_completed();
+        self.notify.reset() || need_poll
     }
 
     fn create_entry(
