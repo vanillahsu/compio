@@ -810,7 +810,9 @@ struct PanicOnDrop;
 
 impl Drop for PanicOnDrop {
     fn drop(&mut self) {
-        panic!("dropped");
+        // The mailbox never drops the payload. This one needs no memory, or
+        // sanitizers would report a leak.
+        std::panic::panic_any(());
     }
 }
 
