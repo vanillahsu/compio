@@ -28,6 +28,7 @@ fn poll_task_with_extra<T: OpCode>(
     })
 }
 
+#[inline(always)]
 fn submit_raw<T: OpCode + 'static>(
     driver: &mut Proactor,
     op: T,

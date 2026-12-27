@@ -120,6 +120,13 @@ impl State {
     pub(crate) fn unschedule(&self) -> Snapshot {
         trace!("unschedule");
 
+        // Only the wakers in other threads set the flag, so usually there's
+        // nothing to clear. If it is set after this load, the task is queued
+        // again.
+        let state = self.load::<Strong>();
+        if !state.is_scheduled() {
+            return state;
+        }
         Snapshot(self.0.fetch_and(!SCHEDULED, Strong::ACQ_REL))
     }
 

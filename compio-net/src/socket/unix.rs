@@ -70,6 +70,10 @@ impl SocketState {
     }
 
     fn set_bit(&self, offset: usize, value: bool) {
+        // Don't write the shared state if it is not changed, which is usual.
+        if self.get_bit(offset) == Some(value) {
+            return;
+        }
         let bits = if value { NON_EMPTY } else { EMPTY } << offset;
         self.state
             .update(Ordering::Relaxed, Ordering::Relaxed, |state| {

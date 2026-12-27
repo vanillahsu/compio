@@ -63,29 +63,19 @@ pin_project_lite::pin_project! {
     /// [`.with_extra()`]: Submit::with_extra
     pub struct Submit<T: OpCode, E = ()> {
         driver: Rc<RefCell<Proactor>>,
-        state: Option<State<T, E>>,
+        // Either the op is not submitted, or it is and there is the key. They are not
+        // in an enum, or the op is moved more times.
+        op: Option<T>,
+        key: Option<Key<T>>,
+        _p: PhantomData<E>,
     }
 
     impl<T: OpCode, E> PinnedDrop for Submit<T, E> {
         fn drop(this: Pin<&mut Self>) {
             let this = this.project();
-            if let Some(State::Submitted { key, .. }) = this.state.take() {
+            if let Some(key) = this.key.take() {
                 this.driver.borrow_mut().cancel(key);
             }
-        }
-    }
-}
-
-enum State<T: OpCode, E> {
-    Idle { op: T },
-    Submitted { key: Key<T>, _p: PhantomData<E> },
-}
-
-impl<T: OpCode, E> State<T, E> {
-    fn submitted(key: Key<T>) -> Self {
-        State::Submitted {
-            key,
-            _p: PhantomData,
         }
     }
 }
@@ -94,7 +84,9 @@ impl<T: OpCode> Submit<T, ()> {
     pub(crate) fn new(driver: Rc<RefCell<Proactor>>, op: T) -> Self {
         Submit {
             driver,
-            state: Some(State::Idle { op }),
+            op: Some(op),
+            key: None,
+            _p: PhantomData,
         }
     }
 
@@ -103,23 +95,11 @@ impl<T: OpCode> Submit<T, ()> {
     /// This is useful if you need to access extra information provided by the
     /// runtime upon completion of the operation.
     pub fn with_extra(mut self) -> Submit<T, Extra> {
-        let driver = self.driver.clone();
-        let Some(state) = self.state.take() else {
-            return Submit {
-                driver,
-                state: None,
-            };
-        };
-        let state = match state {
-            State::Submitted { key, .. } => State::Submitted {
-                key,
-                _p: PhantomData,
-            },
-            State::Idle { op } => State::Idle { op },
-        };
         Submit {
-            driver,
-            state: Some(state),
+            driver: self.driver.clone(),
+            op: self.op.take(),
+            key: self.key.take(),
+            _p: PhantomData,
         }
     }
 }
@@ -130,38 +110,29 @@ impl<T: OpCode + 'static> Future for Submit<T, ()> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
 
-        loop {
-            match this.state.take().expect("Cannot poll after ready") {
-                State::Submitted { key, .. } => {
-                    let entry = poll_task(&mut this.driver.borrow_mut(), cx.get_waker(), key);
-                    match entry {
-                        PushEntry::Pending(key) => {
-                            *this.state = Some(State::submitted(key));
-                            return Poll::Pending;
-                        }
-                        PushEntry::Ready(res) => return Poll::Ready(res),
+        if let Some(op) = this.op.take() {
+            let extra = cx.as_extra(|| this.driver.borrow().default_extra());
+            let entry = submit_raw(&mut this.driver.borrow_mut(), op, extra);
+            match entry {
+                PushEntry::Pending(key) => {
+                    // TODO: Should we register it only the first time
+                    // or every time it's
+                    // being polled?
+                    if let Some(cancel) = cx.get_cancel() {
+                        cancel.register(&key);
                     }
+                    *this.key = Some(key);
                 }
-                State::Idle { op } => {
-                    let extra = cx.as_extra(|| this.driver.borrow().default_extra());
-                    let entry = submit_raw(&mut this.driver.borrow_mut(), op, extra);
-                    match entry {
-                        PushEntry::Pending(key) => {
-                            // TODO: Should we register it only the first time
-                            // or every time it's
-                            // being polled?
-                            if let Some(cancel) = cx.get_cancel() {
-                                cancel.register(&key);
-                            };
-
-                            *this.state = Some(State::submitted(key))
-                        }
-                        PushEntry::Ready(res) => {
-                            return Poll::Ready(res);
-                        }
-                    }
-                }
+                PushEntry::Ready(res) => return Poll::Ready(res),
             }
+        }
+        let key = this.key.take().expect("Cannot poll after ready");
+        match poll_task(&mut this.driver.borrow_mut(), cx.get_waker(), key) {
+            PushEntry::Pending(key) => {
+                *this.key = Some(key);
+                Poll::Pending
+            }
+            PushEntry::Ready(res) => Poll::Ready(res),
         }
     }
 }
@@ -172,36 +143,28 @@ impl<T: OpCode + 'static> Future for Submit<T, Extra> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
 
-        loop {
-            match this.state.take().expect("Cannot poll after ready") {
-                State::Submitted { key, .. } => {
-                    let entry =
-                        poll_task_with_extra(&mut this.driver.borrow_mut(), cx.get_waker(), key);
-                    match entry {
-                        PushEntry::Pending(key) => {
-                            *this.state = Some(State::submitted(key));
-                            return Poll::Pending;
-                        }
-                        PushEntry::Ready(res) => return Poll::Ready(res),
+        if let Some(op) = this.op.take() {
+            let extra = cx.as_extra(|| this.driver.borrow().default_extra());
+            let entry = submit_raw(&mut this.driver.borrow_mut(), op, extra);
+            match entry {
+                PushEntry::Pending(key) => {
+                    if let Some(cancel) = cx.get_cancel() {
+                        cancel.register(&key);
                     }
+                    *this.key = Some(key);
                 }
-                State::Idle { op } => {
-                    let extra = cx.as_extra(|| this.driver.borrow().default_extra());
-                    let entry = submit_raw(&mut this.driver.borrow_mut(), op, extra);
-                    match entry {
-                        PushEntry::Pending(key) => {
-                            if let Some(cancel) = cx.get_cancel() {
-                                cancel.register(&key);
-                            }
-
-                            *this.state = Some(State::submitted(key))
-                        }
-                        PushEntry::Ready(res) => {
-                            return Poll::Ready((res, this.driver.borrow().default_extra()));
-                        }
-                    }
+                PushEntry::Ready(res) => {
+                    return Poll::Ready((res, this.driver.borrow().default_extra()));
                 }
             }
+        }
+        let key = this.key.take().expect("Cannot poll after ready");
+        match poll_task_with_extra(&mut this.driver.borrow_mut(), cx.get_waker(), key) {
+            PushEntry::Pending(key) => {
+                *this.key = Some(key);
+                Poll::Pending
+            }
+            PushEntry::Ready(res) => Poll::Ready(res),
         }
     }
 }
@@ -211,6 +174,6 @@ where
     Submit<T, E>: Future,
 {
     fn is_terminated(&self) -> bool {
-        self.state.is_none()
+        self.op.is_none() && self.key.is_none()
     }
 }

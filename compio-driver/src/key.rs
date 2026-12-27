@@ -4,7 +4,7 @@ use std::{
     fmt::{self, Debug},
     hash::Hash,
     io,
-    mem::{self, ManuallyDrop},
+    mem::{self, ManuallyDrop, MaybeUninit},
     ops::{Deref, DerefMut},
     ptr,
     task::Waker,
@@ -168,6 +168,13 @@ impl<T: OpCode> Key<T> {
     pub(crate) fn take_result(self) -> BufResult<usize, T> {
         // SAFETY: `Key` invariant guarantees that `T` is the actual concrete
         // type.
+        unsafe { self.erased.take_result::<T>().0 }
+    }
+
+    /// The same as [`Key::take_result`], with the [`Extra`].
+    pub(crate) fn take_result_with_extra(self) -> (BufResult<usize, T>, Extra) {
+        // SAFETY: `Key` invariant guarantees that `T` is the actual concrete
+        // type.
         unsafe { self.erased.take_result::<T>() }
     }
 }
@@ -221,13 +228,20 @@ impl Unpin for ErasedKey {}
 impl ErasedKey {
     /// Create [`RawOp`] and get the [`ErasedKey`] to it.
     pub(crate) fn new<T: OpCode + 'static>(op: T, extra: Extra, driver_ty: DriverType) -> Self {
-        let raw_op = RawOp {
-            extra,
-            cancelled: false,
-            result: PushEntry::Pending(None),
-            carrier: Carrier::new(op, driver_ty),
+        // Write the fields to the heap directly. Building it on the stack first
+        // is slower, as it is large.
+        let mut inner = ThinCell::new(MaybeUninit::<RawOp<Carrier<T>>>::uninit());
+        // SAFETY: ThinCell is just created. All fields are written, and none of
+        // them is read or dropped before that.
+        let mut inner = unsafe {
+            let ptr = inner.borrow_unchecked().as_mut_ptr();
+            (&raw mut (*ptr).extra).write(extra);
+            (&raw mut (*ptr).cancelled).write(false);
+            (&raw mut (*ptr).result).write(PushEntry::Pending(None));
+            (&raw mut (*ptr).carrier).write(Carrier::new(op, driver_ty));
+            // `MaybeUninit` has the same layout.
+            ThinCell::<RawOp<Carrier<T>>>::from_raw(inner.leak())
         };
-        let mut inner = ThinCell::new(raw_op);
         // SAFETY:
         // - ThinCell is just created, there will be no shared owner or borrower
         // - Carrier is being pinned by ThinCell, it will have a stable address
@@ -314,12 +328,6 @@ impl ErasedKey {
         ThinCell::count(&self.inner) == 1
     }
 
-    /// Swap the inner [`Extra`] with the provided one, returning the previous
-    /// value.
-    pub(crate) fn swap_extra(&self, extra: Extra) -> Extra {
-        std::mem::replace(&mut self.borrow().extra, extra)
-    }
-
     /// Set waker of the current future.
     pub(crate) fn set_waker(&self, waker: &Waker) {
         let PushEntry::Pending(w) = &mut self.borrow().result else {
@@ -343,12 +351,12 @@ impl ErasedKey {
     ///
     /// Panics if the result is not ready or the `Key` is not unique (multiple
     /// references or borrowed).
-    unsafe fn take_result<T: OpCode>(self) -> BufResult<usize, T> {
+    unsafe fn take_result<T: OpCode>(self) -> (BufResult<usize, T>, Extra) {
         // SAFETY: Caller guarantees that `T` is the actual concrete type.
         let this = unsafe { self.inner.downcast_unchecked::<RawOp<Carrier<T>>>() };
         let op = this.try_unwrap().map_err(|_| ()).expect("Key not unique");
         let res = op.result.take_ready().expect("Result not ready");
-        BufResult(res, op.carrier.into_inner())
+        (BufResult(res, op.carrier.into_inner()), op.extra)
     }
 
     /// Unsafely freeze the `Key` by bypassing borrow flag of [`ThinCell`],

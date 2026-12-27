@@ -49,8 +49,11 @@ impl<T: OpCode> ControlInner<T> {
 /// the heap and guarantees any self-referential pointers to be valid.
 ///
 /// [`ErasedKey`]: crate::key::ErasedKey
-pub(crate) struct Carrier<T: OpCode + ?Sized> {
+// `T` should be `Sized`. Otherwise `op` has to be the last field in the memory,
+// and moving the op is slower if there are small fields before it.
+pub(crate) struct Carrier<T: OpCode> {
     control: ControlInner<T>,
+    #[cfg(fusion)]
     driver_ty: DriverType,
     op: T,
 }
@@ -74,8 +77,11 @@ impl<T: OpCode> Carrier<T> {
         };
         #[cfg(not(fusion))]
         let control = T::Control::default();
+        #[cfg(not(fusion))]
+        let _ = driver_ty;
         Self {
             control,
+            #[cfg(fusion)]
             driver_ty,
             op,
         }

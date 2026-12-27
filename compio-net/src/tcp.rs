@@ -478,25 +478,31 @@ impl TcpStream {
 
 impl AsyncRead for TcpStream {
     #[inline]
-    async fn read<B: IoBufMut>(&mut self, buf: B) -> BufResult<usize, B> {
-        (&*self).read(buf).await
+    fn read<B: IoBufMut>(&mut self, buf: B) -> impl Future<Output = BufResult<usize, B>> {
+        self.inner.recv(buf, RecvFlags::empty())
     }
 
     #[inline]
-    async fn read_vectored<V: IoVectoredBufMut>(&mut self, buf: V) -> BufResult<usize, V> {
-        (&*self).read_vectored(buf).await
+    fn read_vectored<V: IoVectoredBufMut>(
+        &mut self,
+        buf: V,
+    ) -> impl Future<Output = BufResult<usize, V>> {
+        self.inner.recv_vectored(buf, RecvFlags::empty())
     }
 }
 
 impl AsyncRead for &TcpStream {
     #[inline]
-    async fn read<B: IoBufMut>(&mut self, buf: B) -> BufResult<usize, B> {
-        self.inner.recv(buf, RecvFlags::empty()).await
+    fn read<B: IoBufMut>(&mut self, buf: B) -> impl Future<Output = BufResult<usize, B>> {
+        self.inner.recv(buf, RecvFlags::empty())
     }
 
     #[inline]
-    async fn read_vectored<V: IoVectoredBufMut>(&mut self, buf: V) -> BufResult<usize, V> {
-        self.inner.recv_vectored(buf, RecvFlags::empty()).await
+    fn read_vectored<V: IoVectoredBufMut>(
+        &mut self,
+        buf: V,
+    ) -> impl Future<Output = BufResult<usize, V>> {
+        self.inner.recv_vectored(buf, RecvFlags::empty())
     }
 }
 
@@ -625,13 +631,16 @@ impl AsyncReadAncillaryMulti for &TcpStream {
 
 impl AsyncWrite for TcpStream {
     #[inline]
-    async fn write<T: IoBuf>(&mut self, buf: T) -> BufResult<usize, T> {
-        (&*self).write(buf).await
+    fn write<T: IoBuf>(&mut self, buf: T) -> impl Future<Output = BufResult<usize, T>> {
+        self.inner.send(buf, MSG_NOSIGNAL)
     }
 
     #[inline]
-    async fn write_vectored<T: IoVectoredBuf>(&mut self, buf: T) -> BufResult<usize, T> {
-        (&*self).write_vectored(buf).await
+    fn write_vectored<T: IoVectoredBuf>(
+        &mut self,
+        buf: T,
+    ) -> impl Future<Output = BufResult<usize, T>> {
+        self.inner.send_vectored(buf, MSG_NOSIGNAL)
     }
 
     #[inline]
@@ -647,13 +656,16 @@ impl AsyncWrite for TcpStream {
 
 impl AsyncWrite for &TcpStream {
     #[inline]
-    async fn write<T: IoBuf>(&mut self, buf: T) -> BufResult<usize, T> {
-        self.inner.send(buf, MSG_NOSIGNAL).await
+    fn write<T: IoBuf>(&mut self, buf: T) -> impl Future<Output = BufResult<usize, T>> {
+        self.inner.send(buf, MSG_NOSIGNAL)
     }
 
     #[inline]
-    async fn write_vectored<T: IoVectoredBuf>(&mut self, buf: T) -> BufResult<usize, T> {
-        self.inner.send_vectored(buf, MSG_NOSIGNAL).await
+    fn write_vectored<T: IoVectoredBuf>(
+        &mut self,
+        buf: T,
+    ) -> impl Future<Output = BufResult<usize, T>> {
+        self.inner.send_vectored(buf, MSG_NOSIGNAL)
     }
 
     #[inline]

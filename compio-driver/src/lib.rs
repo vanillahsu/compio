@@ -246,6 +246,7 @@ impl Proactor {
     /// for another driver type.
     ///
     /// [`InvalidInput`]: io::ErrorKind::InvalidInput
+    #[inline(always)]
     pub fn push_with_extra<T: sys::OpCode + 'static>(
         &mut self,
         op: T,
@@ -349,8 +350,8 @@ impl Proactor {
     ) -> PushEntry<Key<T>, (BufResult<usize, T>, Extra)> {
         instrument!(compio_log::Level::DEBUG, "pop", ?key);
         if key.has_result() {
-            let extra = key.swap_extra(self.default_extra());
-            let (res, buf) = key.take_result().into_parts();
+            let (res, extra) = key.take_result_with_extra();
+            let (res, buf) = res.into_parts();
             PushEntry::Ready((BufResult(resume_unwind_io(res), buf), extra))
         } else {
             PushEntry::Pending(key)
