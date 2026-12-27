@@ -40,6 +40,8 @@ bytes = { workspace = true }
 h2 = { workspace = true }
 http = { workspace = true }
 
+futures-channel = { workspace = true }
+
 rand = "0.10.0"
 rcgen = { workspace = true }
 rsa = "0.10.0-rc.17"

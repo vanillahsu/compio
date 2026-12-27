@@ -11,7 +11,7 @@ use std::{
     mem::ManuallyDrop,
     pin::Pin,
     sync::{Arc, Mutex},
-    task::{Context, Poll},
+    task::{Context, Poll, ready},
 };
 
 use futures_util::{AsyncRead, AsyncWrite};
@@ -122,6 +122,9 @@ pub struct AllowStd<S> {
     context: *mut (),
     /// `None` after handshaking.
     failed: Option<FailedStream<S>>,
+    /// Whether `close_notify` was sent, or sending it failed.
+    notified: Option<bool>,
+    closed: bool,
 }
 
 impl<S> AllowStd<S> {
@@ -130,6 +133,8 @@ impl<S> AllowStd<S> {
             inner: ManuallyDrop::new(OpensslInner::new(inner)),
             context: cx as *mut _ as *mut (),
             failed: Some(failed),
+            notified: None,
+            closed: false,
         }
     }
 
@@ -153,6 +158,29 @@ impl<S> AllowStd<S> {
         self.inner.handshaken = true;
         self.failed = None;
     }
+
+    /// Whether it was tried to send `close_notify`.
+    pub fn is_notified(&self) -> bool {
+        self.notified.is_some()
+    }
+
+    pub fn set_notified(&mut self, sent: bool) {
+        self.notified = Some(sent);
+    }
+}
+
+/// Whether an error of sending `close_notify` only means that the peer has
+/// already closed the connection. That's fine, because it doesn't need it any
+/// more.
+///
+/// Secure Transport may send data together with it which was not sent by an
+/// earlier flush. But an error doesn't tell whether there was any, and the data
+/// sent before may be lost as well if the peer resets the connection.
+pub fn is_peer_gone(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::NotConnected | io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
+    )
 }
 
 impl<S> Drop for AllowStd<S> {
@@ -171,6 +199,28 @@ impl<S> Drop for AllowStd<S> {
 // *mut () context is neither Send nor Sync
 unsafe impl<S: Send> Send for AllowStd<S> {}
 unsafe impl<S: Sync> Sync for AllowStd<S> {}
+
+impl<S> AllowStd<S>
+where
+    S: AsyncWrite + Unpin,
+{
+    /// Flush `close_notify` and close the stream. All other data must be
+    /// flushed before.
+    pub fn poll_close(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        // On FreeBSD, shutting down a socket again can discard the data which
+        // the peer still sends.
+        if !self.closed {
+            match ready!(Pin::new(&mut *self.inner).poll_close(cx)) {
+                Err(e) if !is_peer_gone(&e) => return Poll::Ready(Err(e)),
+                _ => self.closed = true,
+            }
+        }
+        if self.notified == Some(false) {
+            return Poll::Ready(Err(io::Error::other("`close_notify` was not sent")));
+        }
+        Poll::Ready(Ok(()))
+    }
+}
 
 impl<S> AllowStd<S>
 where
@@ -210,5 +260,61 @@ where
 
     fn flush(&mut self) -> io::Result<()> {
         self.with_context(|ctx, stream| stream.poll_flush(ctx))
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use futures_util::task::noop_waker;
+
+    use super::*;
+
+    /// Flushing or closing fails with the errors.
+    struct Fails(Option<io::ErrorKind>, Option<io::ErrorKind>);
+
+    fn result(kind: Option<io::ErrorKind>) -> Poll<io::Result<()>> {
+        Poll::Ready(kind.map_or(Ok(()), |kind| Err(kind.into())))
+    }
+
+    impl AsyncWrite for Fails {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            result(self.0)
+        }
+
+        fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            ready!(self.as_mut().poll_flush(cx))?;
+            result(self.1)
+        }
+    }
+
+    #[test]
+    fn close_after_peer() {
+        use io::ErrorKind::*;
+
+        let waker = noop_waker();
+        let cx = &mut Context::from_waker(&waker);
+        for (kind, ok) in [
+            (NotConnected, true),
+            (ConnectionReset, true),
+            (BrokenPipe, true),
+            (TimedOut, false),
+        ] {
+            for stream in [Fails(Some(kind), None), Fails(None, Some(kind))] {
+                let mut stream = AllowStd::new(stream, FailedStream::new(), cx);
+                stream.finish_handshake();
+                let Poll::Ready(res) = stream.poll_close(cx) else {
+                    panic!("it never waits");
+                };
+                assert_eq!(res.is_ok(), ok, "{kind:?}");
+            }
+        }
     }
 }

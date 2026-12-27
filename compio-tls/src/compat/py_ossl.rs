@@ -4,7 +4,7 @@ use std::{
     io::{self, Read, Write},
     marker::Unpin,
     pin::Pin,
-    task::{Context, Poll},
+    task::{Context, Poll, ready},
 };
 
 use compio_py_dynamic_openssl::{
@@ -13,7 +13,7 @@ use compio_py_dynamic_openssl::{
 };
 use futures_util::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
-use super::common::{AllowStd, FailedStream};
+use super::common::{AllowStd, FailedStream, is_peer_gone};
 use crate::alert::flush_alert;
 
 #[derive(Debug)]
@@ -131,11 +131,19 @@ where
     }
 
     fn poll_close(mut self: Pin<&mut Self>, ctx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.with_context(ctx, |s| match s.shutdown() {
-            Ok(_) => Ok(()),
-            Err(e) if e.code() == ErrorCode::ZERO_RETURN => Ok(()),
-            Err(e) => Err(e.into_io_error().unwrap_or_else(io::Error::other)),
-        })
+        if !self.0.get_ref().is_notified() {
+            ready!(self.as_mut().poll_flush(ctx))?;
+            let res = ready!(self.with_context(ctx, |s| match s.shutdown() {
+                Ok(_) => Ok(()),
+                Err(e) if e.code() == ErrorCode::ZERO_RETURN => Ok(()),
+                Err(e) => Err(e.into_io_error().unwrap_or_else(io::Error::other)),
+            }));
+            // A second shutdown would wait for the `close_notify` of the peer.
+            let res = res.or_else(|e| if is_peer_gone(&e) { Ok(()) } else { Err(e) });
+            self.0.get_mut().set_notified(res.is_ok());
+            res?;
+        }
+        self.0.get_mut().poll_close(ctx)
     }
 }
 
