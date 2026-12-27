@@ -150,3 +150,27 @@ fn empty_buffer_yields_nothing() {
     assert!(unsafe { AncillaryIter::new(&buf) }.next().is_none());
     assert!(unsafe { AncillaryIter::new(&[]) }.next().is_none());
 }
+
+/// The kernel may report the original length of a truncated message.
+#[test]
+fn truncated_message() {
+    let mut buf = AncillaryBuf::<128>::new();
+    let mut builder = buf.builder();
+    builder.push(1, 1, &u32::MAX).unwrap();
+    builder.push(2, 2, &[7u8; 32]).unwrap();
+    let first = ancillary_space::<u32>();
+    let header = ancillary_space::<()>();
+
+    // Only 8 bytes of the second message are left.
+    let len = first + header + 8;
+    let mut iter = unsafe { AncillaryIter::new(&buf[..len]) };
+    assert_eq!(iter.next().unwrap().data::<u32>().unwrap(), u32::MAX);
+    let cmsg = iter.next().unwrap();
+    assert_eq!((cmsg.level(), cmsg.ty()), (2, 2));
+    assert_eq!(cmsg.data::<[u8; 8]>().unwrap(), [7; 8]);
+    assert!(matches!(
+        cmsg.data::<[u8; 32]>(),
+        Err(CodecError::BufferTooSmall)
+    ));
+    assert!(iter.next().is_none());
+}

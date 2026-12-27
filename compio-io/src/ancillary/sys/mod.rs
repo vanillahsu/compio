@@ -118,7 +118,10 @@ impl CMsgIter {
         let header = unsafe { ptr.add(offset).cast::<cmsghdr>().as_ref() }?;
         let data_offset = unsafe { CMSG_DATA(header) }.addr() - ptr.addr();
         let len: usize = header.cmsg_len as _;
-        let data_len = len.saturating_sub(data_offset - offset);
+        // The length may be larger than the buffer if the message is truncated.
+        let data_len = len
+            .saturating_sub(data_offset - offset)
+            .min(self.len.saturating_sub(data_offset));
         let buffer = unsafe { slice::from_raw_parts(ptr.add(data_offset), data_len) };
         Some(CMsgRef(header, buffer))
     }
