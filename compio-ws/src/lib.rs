@@ -177,6 +177,8 @@ pin_project! {
         #[pin]
         inner: async_tungstenite::WebSocketStream<MaybePollStream<S>>,
         next_item: Option<Option<Result<Message, WsError>>>,
+        // The error of flushing the replies, which is returned after the item.
+        flush_error: Option<WsError>,
     }
 }
 
@@ -243,6 +245,7 @@ impl<S: AsFd + 'static> WebSocketStream<S> {
         WebSocketStream {
             inner,
             next_item: None,
+            flush_error: None,
         }
     }
 
@@ -308,13 +311,29 @@ impl<S: AsFd + 'static> Stream for WebSocketStream<S> {
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let mut this = self.project();
         loop {
+            if let Some(error) = this.flush_error.take() {
+                break Poll::Ready(Some(Err(error)));
+            }
             if this.next_item.is_some() {
-                ready!(this.inner.as_mut().poll_flush(cx))?;
-                ready!(futures_util::AsyncWrite::poll_flush(
-                    Pin::new(this.inner.get_mut().get_mut()),
-                    cx
-                ))?;
-                break Poll::Ready(this.next_item.take().expect("next_item should be Some"));
+                // Send the replies before returning the item.
+                let mut res = ready!(this.inner.as_mut().poll_flush(cx));
+                if res.is_ok() {
+                    res = ready!(futures_util::AsyncWrite::poll_flush(
+                        Pin::new(this.inner.get_mut().get_mut()),
+                        cx
+                    ))
+                    .map_err(WsError::from);
+                }
+                let item = this.next_item.take().expect("next_item should be Some");
+                // Don't lose the received message. Otherwise the stream has
+                // ended already.
+                if let Err(error) = res
+                    && matches!(item, Some(Ok(_)))
+                    && !matches!(error, WsError::ConnectionClosed | WsError::AlreadyClosed)
+                {
+                    *this.flush_error = Some(error);
+                }
+                break Poll::Ready(item);
             } else {
                 let item = ready!(this.inner.as_mut().poll_next(cx));
                 *this.next_item = Some(item);
@@ -325,7 +344,7 @@ impl<S: AsFd + 'static> Stream for WebSocketStream<S> {
 
 impl<S: AsFd + 'static> FusedStream for WebSocketStream<S> {
     fn is_terminated(&self) -> bool {
-        self.inner.is_terminated()
+        self.inner.is_terminated() && self.next_item.is_none() && self.flush_error.is_none()
     }
 }
 

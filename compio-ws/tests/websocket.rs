@@ -211,3 +211,45 @@ async fn compat_ping_pong() {
     let response = ws.next().await.unwrap().unwrap();
     assert!(response.is_close());
 }
+
+/// The received messages are not lost if the replies cannot be sent, and the
+/// stream ends.
+#[cfg(unix)]
+#[compio_macros::test]
+async fn read_after_flush_error() {
+    use std::io::Write;
+
+    use compio_net::UnixStream;
+    use compio_ws::WebSocketStream;
+    use futures_util::StreamExt;
+    use tungstenite::protocol::Role;
+
+    let (mut tx, rx) = std::os::unix::net::UnixStream::pair().unwrap();
+    // A ping and two texts. No one reads the pong.
+    tx.write_all(b"\x89\x00\x81\x01a\x81\x01b").unwrap();
+    drop(tx);
+
+    let stream = UnixStream::from_std(rx).unwrap();
+    let mut ws = WebSocketStream::from_raw_socket(stream, Role::Client, None)
+        .await
+        .unwrap();
+    let mut messages = vec![];
+    let mut errors = 0;
+    loop {
+        match ws.next().await {
+            Some(Ok(message)) => messages.push(message),
+            Some(Err(_)) => errors += 1,
+            None => break,
+        }
+        assert!(errors < 10, "the stream doesn't end");
+    }
+    assert!(errors > 0);
+    assert_eq!(
+        messages,
+        [
+            Message::Ping(vec![].into()),
+            Message::Text("a".into()),
+            Message::Text("b".into()),
+        ]
+    );
+}
