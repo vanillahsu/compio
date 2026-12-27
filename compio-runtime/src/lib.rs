@@ -43,7 +43,7 @@ use std::{
     rc::Rc,
     sync::Arc,
     task::{Poll, Waker},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use compio_driver::{AsRawFd, DriverType, OpCode, Proactor, ProactorBuilder, RawFd};
@@ -58,6 +58,11 @@ pub use crate::root::RootWaker;
 #[cfg(feature = "time")]
 use crate::time::TimerRuntime;
 pub use crate::{attacher::*, cancel::CancelToken, future::*};
+
+/// How long [`Runtime::block_on`] may run without asking the driver for
+/// completions, while the future and the tasks keep waking each other. This is
+/// real time, unlike the runtime's clock.
+const MAX_POLL_INTERVAL: Duration = Duration::from_micros(5);
 
 scoped_tls::scoped_thread_local!(static CURRENT_RUNTIME: Runtime);
 
@@ -225,16 +230,36 @@ impl Runtime {
             self.enter(|| {
                 let waker = RootWaker::new(self);
                 let mut future = std::pin::pin!(future);
+                // When the driver was polled without waiting.
+                let mut last_poll: Option<Instant> = None;
+                let mut skipped = false;
                 loop {
                     if let Poll::Ready(result) = waker.poll(self, future.as_mut()) {
+                        if skipped {
+                            // Submit the operations of the previous rounds.
+                            self.poll_with(Some(Duration::ZERO));
+                        }
                         self.run();
                         return result;
                     }
                     let remaining_tasks = self.run();
+                    // The future and the tasks wake each other. Don't ask the
+                    // driver each time, but still often enough for the others.
+                    if !remaining_tasks
+                        && waker.is_woken(self)
+                        && self.scheduler.deferred.borrow().is_empty()
+                        && last_poll.is_some_and(|last| last.elapsed() < MAX_POLL_INTERVAL)
+                    {
+                        skipped = true;
+                        continue;
+                    }
+                    skipped = false;
                     if remaining_tasks || waker.is_woken(self) {
                         self.poll_with(Some(Duration::ZERO));
+                        last_poll = Some(Instant::now());
                     } else {
                         self.poll();
+                        last_poll = None;
                     }
                 }
             })
