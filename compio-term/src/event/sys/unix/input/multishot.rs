@@ -6,7 +6,9 @@ use std::{
 };
 
 use compio_driver::{BufferRef, SharedFd, op::ReadMulti};
-use compio_runtime::{Runtime, SubmitMultiFactory, SubmitMultiManaged, SubmitMultiStream};
+use compio_runtime::{
+    Runtime, SubmitMultiFactory, SubmitMultiManaged, SubmitMultiStream, Submitter,
+};
 use futures_core::Stream;
 
 use super::{
@@ -19,7 +21,7 @@ type ReadStream = SubmitMultiStream<ReadFactory>;
 
 struct ReadFactory {
     terminal: SharedFd<File>,
-    runtime: Runtime,
+    runtime: Submitter,
 }
 
 impl SubmitMultiFactory for ReadFactory {
@@ -40,7 +42,11 @@ pub(crate) struct Input {
 impl Input {
     pub(crate) fn new(terminal: SharedFd<File>, runtime: Runtime, _: TermType) -> io::Result<Self> {
         runtime.buffer_pool()?;
-        let factory = ReadFactory { terminal, runtime };
+        // The runtime may own the stream, so don't hold the runtime.
+        let factory = ReadFactory {
+            terminal,
+            runtime: runtime.submitter(),
+        };
         let stream = SubmitMultiStream::new(factory);
         Ok(Self { stream })
     }

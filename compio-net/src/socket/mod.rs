@@ -348,7 +348,7 @@ impl Socket {
         flags: RecvFlags,
     ) -> impl Stream<Item = io::Result<BufferRef>> {
         let fd = self.to_shared_fd();
-        let rt = Runtime::current();
+        let rt = Runtime::with_current(Runtime::submitter);
         SubmitMultiStream::new(move || {
             let buffer_pool = rt.buffer_pool()?;
             let op = RecvMulti::new(fd.clone(), &buffer_pool, len, flags)?;
@@ -448,7 +448,7 @@ impl Socket {
         flags: RecvFlags,
     ) -> impl Stream<Item = io::Result<RecvFromMultiResult>> {
         let fd = self.to_shared_fd();
-        let rt = Runtime::current();
+        let rt = Runtime::with_current(Runtime::submitter);
         SubmitMultiStream::new(move || {
             let buffer_pool = rt.buffer_pool()?;
             let op = RecvFromMulti::new(fd.clone(), &buffer_pool, flags)?;
@@ -518,7 +518,7 @@ impl Socket {
         flags: RecvFlags,
     ) -> impl Stream<Item = io::Result<RecvMsgMultiResult>> {
         let fd = self.to_shared_fd();
-        let rt = Runtime::current();
+        let rt = Runtime::with_current(Runtime::submitter);
         SubmitMultiStream::new(move || {
             let buffer_pool = rt.buffer_pool()?;
             let op = RecvMsgMulti::new(fd.clone(), &buffer_pool, control_len, flags)?;

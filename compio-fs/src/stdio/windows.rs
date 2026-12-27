@@ -174,8 +174,8 @@ impl AsyncReadManaged for &Stdin {
     type Buffer = BufferRef;
 
     async fn read_managed(&mut self, len: usize) -> io::Result<Option<Self::Buffer>> {
-        let runtime = Runtime::current();
-        let buffer_pool = runtime.buffer_pool()?;
+        // Don't hold the runtime while waiting, or its tasks are never dropped.
+        let buffer_pool = Runtime::with_current(|rt| rt.buffer_pool())?;
         if self.isatty {
             let buf = buffer_pool.pop()?;
             let op = StdRead::new(io::stdin(), buf);

@@ -349,6 +349,15 @@ impl Runtime {
         self.driver.borrow_mut().attach(fd)
     }
 
+    /// Get a handle to submit operations later. Unlike [`Runtime`], it doesn't
+    /// keep the tasks alive, so a task may own it.
+    #[doc(hidden)]
+    pub fn submitter(&self) -> Submitter {
+        Submitter {
+            driver: self.driver.clone(),
+        }
+    }
+
     /// Submit an operation to the runtime.
     ///
     /// You only need this when authoring your own [`OpCode`].
@@ -529,6 +538,25 @@ impl Runtime {
     /// [`Unsupported`]: std::io::ErrorKind::Unsupported
     pub fn unregister_personality(&self, personality: u16) -> io::Result<()> {
         self.driver.borrow_mut().unregister_personality(personality)
+    }
+}
+
+/// See [`Runtime::submitter`].
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct Submitter {
+    driver: Rc<RefCell<Proactor>>,
+}
+
+impl Submitter {
+    /// See [`Runtime::submit_multi`].
+    pub fn submit_multi<T: OpCode + 'static>(&self, op: T) -> SubmitMulti<T> {
+        SubmitMulti::new(self.driver.clone(), op)
+    }
+
+    /// See [`Runtime::buffer_pool`].
+    pub fn buffer_pool(&self) -> io::Result<BufferPool> {
+        self.driver.borrow_mut().buffer_pool()
     }
 }
 

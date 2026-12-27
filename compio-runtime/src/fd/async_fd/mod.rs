@@ -151,11 +151,13 @@ impl<T: AsFd + 'static> AsyncReadManaged for &AsyncFd<T> {
     type Buffer = BufferRef;
 
     async fn read_managed(&mut self, len: usize) -> io::Result<Option<Self::Buffer>> {
-        let runtime = Runtime::current();
         let fd = self.to_shared_fd();
-        let op = read_op!(self, ReadManaged::new(fd, &runtime.buffer_pool()?, len)?);
-        let res = runtime.submit(op).await;
-        unsafe { res.take_buffer() }
+        // Don't hold the runtime while waiting, or its tasks are never dropped.
+        let submit = Runtime::with_current(|rt| {
+            let op = read_op!(self, ReadManaged::new(fd, &rt.buffer_pool()?, len)?);
+            io::Result::Ok(rt.submit(op))
+        })?;
+        unsafe { submit.await.take_buffer() }
     }
 }
 
@@ -184,7 +186,7 @@ fn read_multi<T: AsFd + 'static>(
     fd: AsyncFd<T>,
     len: usize,
 ) -> impl Stream<Item = io::Result<BufferRef>> {
-    let runtime = Runtime::current();
+    let runtime = Runtime::with_current(Runtime::submitter);
     SubmitMultiStream::new(move || {
         let pool = runtime.buffer_pool()?;
         let op = read_op!(fd, ReadMulti::new(fd.to_shared_fd(), &pool, len)?);
