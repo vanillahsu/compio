@@ -93,3 +93,29 @@ fn wake_after_flush_in_task() {
         runtime.flush();
     });
 }
+
+/// The future is woken in another thread, while a task calls `block_on`, which
+/// consumes the notification of the driver.
+#[tokio::test(flavor = "current_thread")]
+async fn wake_in_nested_block_on() {
+    fn remote(delay: Duration) -> impl Future<Output = ()> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            std::thread::sleep(delay);
+            tx.send(()).ok();
+        });
+        async move { rx.await.unwrap() }
+    }
+
+    let runtime = RuntimeCompat::<TokioAdapter>::new(Runtime::new().unwrap()).unwrap();
+    let future = runtime.execute(async {
+        compio_runtime::spawn(async {
+            Runtime::with_current(|r| r.block_on(remote(Duration::from_millis(100))))
+        })
+        .detach();
+        remote(Duration::from_millis(20)).await;
+    });
+    tokio::time::timeout(Duration::from_secs(5), future)
+        .await
+        .expect("the wakeup is lost");
+}

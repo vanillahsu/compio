@@ -47,6 +47,9 @@ struct Item {
     next: Option<TaskId>,
     task: Option<Task>,
     is_hot: bool,
+    /// Woken while it is running, and to be linked after it is put back. It is
+    /// only used if the executor is entered again by the task.
+    is_woken: bool,
 }
 
 impl TaskQueue {
@@ -102,28 +105,43 @@ impl TaskQueue {
     pub fn pop_hot(&self) -> Option<(TaskId, Task)> {
         unsafe {
             self.with_inner(|inner| {
-                let key = inner.head?;
-                let item = &mut inner.map[key];
-                debug_assert!(item.is_hot && item.prev.is_none());
-                let task = item.task.take().expect("Task has already been taken");
-                item.is_hot = false;
-                inner.head = item.next.take();
-                if let Some(next) = inner.head {
-                    inner.map[next].prev = None;
-                } else {
-                    inner.tail = None;
+                loop {
+                    let key = inner.head?;
+                    let item = &mut inner.map[key];
+                    debug_assert!(item.is_hot && item.prev.is_none());
+                    let task = item.task.take();
+                    item.is_hot = false;
+                    // The task is running if it is taken, and this is a nested
+                    // call in it, such as `block_on`. Don't lose the wakeup.
+                    item.is_woken = task.is_none();
+                    inner.head = item.next.take();
+                    if let Some(next) = inner.head {
+                        inner.map[next].prev = None;
+                    } else {
+                        inner.tail = None;
+                    }
+                    if let Some(task) = task {
+                        return Some((key, task));
+                    }
                 }
-                Some((key, task))
             })
         }
     }
 
-    pub fn reset(&self, key: TaskId, task: Task) {
+    /// Put the task back after it is polled. Returns the task if the queue was
+    /// cleared by the task.
+    pub fn reset(&self, key: TaskId, task: Task) -> Result<(), Task> {
         unsafe {
             self.with_inner(|inner| {
-                let place = inner.map.get_mut(key).expect("Invalid key");
+                let Some(place) = inner.map.get_mut(key) else {
+                    return Err(task);
+                };
                 debug_assert!(place.task.is_none(), "Task was not taken");
                 place.task = Some(task);
+                if std::mem::take(&mut place.is_woken) {
+                    inner.make_hot(key);
+                }
+                Ok(())
             })
         }
     }
@@ -146,6 +164,7 @@ impl TaskQueue {
                         next: None,
                         task: Some(ptr),
                         is_hot: false,
+                        is_woken: false,
                     }
                 });
                 inner.make_hot(key);

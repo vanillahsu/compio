@@ -14,15 +14,10 @@
     html_favicon_url = "https://github.com/compio-rs/compio-logo/raw/refs/heads/master/generated/colored-bold.svg"
 )]
 
-use std::{
-    io,
-    ops::Deref,
-    task::{Context, Poll},
-    time::Duration,
-};
+use std::{io, ops::Deref, task::Poll, time::Duration};
 
 use compio_log::error;
-use compio_runtime::{Runtime, SpawnMeta, console};
+use compio_runtime::{RootWaker, Runtime, SpawnMeta, console};
 use mod_use::mod_use;
 
 mod_use![sys];
@@ -56,11 +51,13 @@ impl<A: Adapter> RuntimeCompat<A> {
     }
 
     async fn drive<F: Future>(&self, f: F) -> F::Output {
-        let waker = self.runtime.waker();
-        let mut context = Context::from_waker(&waker);
+        let waker = RootWaker::new(&self.runtime);
         let mut future = std::pin::pin!(f);
         loop {
-            if let Poll::Ready(result) = self.runtime.enter(|| future.as_mut().poll(&mut context)) {
+            if let Poll::Ready(result) = self
+                .runtime
+                .enter(|| waker.poll(&self.runtime, future.as_mut()))
+            {
                 self.runtime.enter(|| self.runtime.run());
                 return result;
             }
@@ -68,6 +65,7 @@ impl<A: Adapter> RuntimeCompat<A> {
             let mut remaining_tasks = self.runtime.enter(|| self.runtime.run());
 
             remaining_tasks |= self.runtime.flush();
+            remaining_tasks |= waker.is_woken(&self.runtime);
 
             let timeout = if remaining_tasks {
                 Some(Duration::ZERO)

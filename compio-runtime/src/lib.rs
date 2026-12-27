@@ -25,6 +25,7 @@ mod affinity;
 mod attacher;
 mod cancel;
 mod future;
+mod root;
 mod waker;
 
 pub mod fd;
@@ -33,7 +34,7 @@ pub mod fd;
 pub mod time;
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::HashSet,
     fmt::Debug,
     future::Future,
@@ -41,7 +42,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     rc::Rc,
     sync::Arc,
-    task::{Context, Poll, Waker},
+    task::{Poll, Waker},
     time::Duration,
 };
 
@@ -52,6 +53,8 @@ use compio_executor::{Executor, ExecutorConfig};
 use compio_log::{debug, instrument};
 
 use crate::affinity::bind_to_cpu_set;
+#[doc(hidden)]
+pub use crate::root::RootWaker;
 #[cfg(feature = "time")]
 use crate::time::TimerRuntime;
 pub use crate::{attacher::*, cancel::CancelToken, future::*};
@@ -77,6 +80,8 @@ pub struct Runtime {
 struct Scheduler {
     executor: Executor,
     deferred: RefCell<Vec<Waker>>,
+    /// The number of times that all tasks were cleared.
+    clears: Cell<usize>,
 }
 
 impl Scheduler {
@@ -104,6 +109,7 @@ impl Scheduler {
     fn clear(&self) {
         self.executor.clear();
         drop(self.deferred.take());
+        self.clears.set(self.clears.get().wrapping_add(1));
     }
 }
 
@@ -217,16 +223,15 @@ impl Runtime {
         let future = console::instrument_block_on(meta, future);
         let result = catch_unwind(AssertUnwindSafe(|| {
             self.enter(|| {
-                let waker = self.waker();
-                let mut context = Context::from_waker(&waker);
+                let waker = RootWaker::new(self);
                 let mut future = std::pin::pin!(future);
                 loop {
-                    if let Poll::Ready(result) = future.as_mut().poll(&mut context) {
+                    if let Poll::Ready(result) = waker.poll(self, future.as_mut()) {
                         self.run();
                         return result;
                     }
                     let remaining_tasks = self.run();
-                    if remaining_tasks {
+                    if remaining_tasks || waker.is_woken(self) {
                         self.poll_with(Some(Duration::ZERO));
                     } else {
                         self.poll();
@@ -668,6 +673,7 @@ impl RuntimeBuilder {
             scheduler: Rc::new(Scheduler {
                 executor,
                 deferred: RefCell::default(),
+                clears: Cell::default(),
             }),
             driver: Rc::new(RefCell::new(driver)),
             #[cfg(feature = "time")]

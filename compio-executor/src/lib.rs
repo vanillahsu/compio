@@ -324,8 +324,11 @@ impl Executor {
                 // final poll and never calls `Task::drop` on it again.
                 unsafe { task.drop() };
                 queue.remove(id);
-            } else {
-                queue.reset(id, task);
+            } else if let Err(task) = queue.reset(id, task) {
+                // SAFETY: The task was not in the queue when it was cleared, so
+                // it is not dropped yet.
+                unsafe { task.drop() };
+                task.wait_for_scheduling();
             }
         }
 

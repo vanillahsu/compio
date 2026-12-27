@@ -90,5 +90,9 @@ required-features = ["time"]
 
 
 [[test]]
+name = "nested"
+required-features = ["time"]
+
+[[test]]
 name = "panic"
 required-features = ["time"]
