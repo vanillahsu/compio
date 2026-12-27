@@ -57,7 +57,7 @@ pub(crate) struct ConnectionState {
     /// dropped `closed()` drops its listener, so it leaves nothing behind.
     on_drained: Event,
     driver_waker: Option<Waker>,
-    on_connected: Option<Waker>,
+    on_connected: VecDeque<Waker>,
     on_handshake_data: Option<Waker>,
     datagram_received: VecDeque<Waker>,
     datagrams_unblocked: VecDeque<Waker>,
@@ -76,9 +76,7 @@ impl ConnectionState {
         if let Some(waker) = self.on_handshake_data.take() {
             waker.wake()
         }
-        if let Some(waker) = self.on_connected.take() {
-            waker.wake()
-        }
+        self.on_connected.drain(..).for_each(Waker::wake);
         self.datagram_received.drain(..).for_each(Waker::wake);
         self.datagrams_unblocked.drain(..).for_each(Waker::wake);
         for e in &mut self.stream_opened {
@@ -122,9 +120,7 @@ impl ConnectionState {
                 }
                 Connected => {
                     self.connected = true;
-                    if let Some(waker) = self.on_connected.take() {
-                        waker.wake()
-                    }
+                    self.on_connected.drain(..).for_each(Waker::wake);
                     if self.conn.side().is_client() && !self.conn.accepted_0rtt() {
                         // Wake up rejected 0-RTT streams so they can fail
                         // immediately with `ZeroRttRejected` errors.
@@ -240,7 +236,7 @@ impl ConnectionInner {
                 drained: false,
                 on_drained: Event::new(),
                 driver_waker: None,
-                on_connected: None,
+                on_connected: VecDeque::new(),
                 on_handshake_data: None,
                 datagram_received: VecDeque::new(),
                 datagrams_unblocked: VecDeque::new(),
@@ -554,10 +550,7 @@ impl Future for Connecting {
             return Poll::Ready(Ok(Connection(self.0.clone())));
         }
 
-        match &state.on_connected {
-            Some(waker) if waker.will_wake(cx.waker()) => {}
-            _ => state.on_connected = Some(cx.waker().clone()),
-        }
+        register(&mut state.on_connected, cx.waker());
 
         Poll::Pending
     }
@@ -950,10 +943,7 @@ impl Connection {
                 return Poll::Ready(Ok(state.conn.accepted_0rtt()));
             }
 
-            match &state.on_connected {
-                Some(waker) if waker.will_wake(cx.waker()) => {}
-                _ => state.on_connected = Some(cx.waker().clone()),
-            }
+            register(&mut state.on_connected, cx.waker());
 
             Poll::Pending
         })

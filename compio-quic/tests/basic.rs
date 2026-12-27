@@ -11,7 +11,7 @@ use compio_quic::{
     TransportConfig,
 };
 use compio_runtime::time::{sleep, timeout};
-use futures_util::join;
+use futures_util::{future::join_all, join};
 use socket2::{Domain, Protocol, Socket, Type};
 
 mod common;
@@ -423,6 +423,74 @@ async fn empty_udp_packet_does_not_panic() {
     drop(client_conn);
     client.shutdown().await.unwrap();
     server.shutdown().await.unwrap();
+}
+
+#[compio_macros::test]
+async fn accepted_0rtt_wakes_all() {
+    let _guard = subscribe();
+
+    let endpoint = endpoint().await;
+
+    let (waiters, conn) = join!(
+        async {
+            let connecting = endpoint.wait_incoming().await.unwrap().accept().unwrap();
+            let conn = connecting.into_0rtt().unwrap();
+            // Separate tasks, as each has its own waker.
+            let waiters = (0..3).map(|_| {
+                let conn = conn.clone();
+                compio_runtime::spawn(async move { conn.accepted_0rtt().await })
+            });
+            timeout(Duration::from_secs(5), join_all(waiters)).await
+        },
+        async {
+            endpoint
+                .connect(endpoint.local_addr().unwrap(), "localhost", None)
+                .unwrap()
+                .await
+                .unwrap()
+        },
+    );
+    for res in waiters.expect("a waiter was not woken") {
+        res.unwrap().unwrap();
+    }
+
+    drop(conn);
+    endpoint.shutdown().await.unwrap();
+}
+
+#[compio_macros::test]
+async fn accepted_0rtt_wakes_all_on_close() {
+    let _guard = subscribe();
+
+    let endpoint = endpoint().await;
+
+    let connecting = endpoint
+        .connect(endpoint.local_addr().unwrap(), "localhost", None)
+        .unwrap();
+    // Keeps the client's handshake from completing.
+    let incoming = endpoint.wait_incoming().await.unwrap();
+    let conn = incoming.accept().unwrap().into_0rtt().unwrap();
+    drop(connecting);
+
+    let waiters = (0..3)
+        .map(|_| {
+            let conn = conn.clone();
+            compio_runtime::spawn(async move { conn.accepted_0rtt().await })
+        })
+        .collect::<Vec<_>>();
+    // Let every task register before closing.
+    sleep(Duration::from_millis(20)).await;
+    conn.close(0u32.into(), b"");
+
+    let results = timeout(Duration::from_secs(5), join_all(waiters))
+        .await
+        .expect("a waiter was not woken");
+    for res in results {
+        res.unwrap().unwrap_err();
+    }
+
+    drop(conn);
+    endpoint.shutdown().await.unwrap();
 }
 
 #[compio_macros::test]
