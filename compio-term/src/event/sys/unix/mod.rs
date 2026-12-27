@@ -3,6 +3,7 @@ use std::{
     future::Future,
     io::{self, IsTerminal},
     os::unix::fs::OpenOptionsExt,
+    path::Path,
     pin::Pin,
     task::{Context, Poll},
     time::Duration,
@@ -36,13 +37,100 @@ enum TermType {
     Stdin,
 }
 
-impl TermType {
-    const fn path(self) -> &'static str {
-        match self {
-            Self::Tty => "/dev/tty",
-            Self::Stdin => "/dev/stdin",
-        }
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+use std::{os::unix::fs::MetadataExt, path::PathBuf};
+
+const TTY_PATH: &str = "/dev/tty";
+
+fn open_terminal(path: impl AsRef<Path>) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags((OFlags::NONBLOCK | OFlags::NOCTTY).bits() as i32)
+        .open(path)
+}
+
+/// Open the terminal of stdin.
+///
+/// `O_NONBLOCK` belongs to the open file description. The one of stdin is
+/// usually shared with stdout, stderr and the parent process, so it should not
+/// be changed.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn open_stdin() -> io::Result<(File, TermType)> {
+    // It opens the terminal again.
+    Ok((open_terminal("/dev/stdin")?, TermType::Stdin))
+}
+
+/// Open the terminal of stdin.
+///
+/// `O_NONBLOCK` belongs to the open file description. The one of stdin is
+/// usually shared with stdout, stderr and the parent process, so it should not
+/// be changed. Opening `/dev/stdin` only duplicates the fd here, so open the
+/// terminal with its name.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn open_stdin() -> io::Result<(File, TermType)> {
+    use std::os::fd::AsFd;
+
+    use rustix::{process::getsid, termios::tcgetsid};
+
+    let stdin = io::stdin();
+    let is_master = is_pty_master();
+    if !is_master
+        && let Some(name) = stdin_name()
+        && let Ok(file) = open_terminal(&name)
+        // Opening the name of some devices creates a new one.
+        && file.metadata()?.rdev() == rustix::fs::fstat(&stdin)?.st_rdev as u64
+    {
+        let term_type = if name == Path::new(TTY_PATH) {
+            TermType::Tty
+        } else {
+            TermType::Stdin
+        };
+        return Ok((file, term_type));
     }
+
+    // The terminal may be owned by another user, e.g., after `su`. The
+    // controlling terminal is always accessible.
+    if !is_master
+        && let Ok(session) = tcgetsid(&stdin)
+        && getsid(None) == Ok(session)
+        && let Ok(file) = open_terminal(TTY_PATH)
+    {
+        return Ok((file, TermType::Tty));
+    }
+
+    // There's no other way. The flags are restored after that.
+    let file = File::from(stdin.as_fd().try_clone_to_owned()?);
+    Ok((file, TermType::Stdin))
+}
+
+/// The name of a master is the one of its slave on FreeBSD.
+#[cfg(target_os = "freebsd")]
+fn is_pty_master() -> bool {
+    // SAFETY: the request doesn't have an argument.
+    unsafe { libc::ioctl(libc::STDIN_FILENO, libc::TIOCPTMASTER) == 0 }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
+fn is_pty_master() -> bool {
+    false
+}
+
+/// `rustix::termios::ttyname` never returns on macOS if there's no name.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn stdin_name() -> Option<PathBuf> {
+    use std::{
+        ffi::{CStr, OsStr},
+        os::unix::ffi::OsStrExt,
+    };
+
+    let mut buf = [0u8; 1024];
+    // SAFETY: the buffer is valid for its length.
+    let res = unsafe { libc::ttyname_r(libc::STDIN_FILENO, buf.as_mut_ptr().cast(), buf.len()) };
+    if res != 0 {
+        return None;
+    }
+    let name = CStr::from_bytes_until_nul(&buf).ok()?;
+    Some(OsStr::from_bytes(name.to_bytes()).into())
 }
 
 type ResizeListener = Pin<Box<dyn Future<Output = io::Result<()>>>>;
@@ -50,6 +138,8 @@ type ResizeListener = Pin<Box<dyn Future<Output = io::Result<()>>>>;
 pub(crate) struct EventSource {
     input: Input,
     terminal: SharedFd<File>,
+    /// The original flags of the terminal.
+    flags: OFlags,
     parser: Parser,
     escape_timer: Option<Sleep>,
     resize: ResizeListener,
@@ -62,16 +152,12 @@ impl EventSource {
             io::Error::other("EventStream must be created inside a Compio runtime")
         })?;
 
-        let term_type = if io::stdin().is_terminal() {
-            TermType::Stdin
+        let (terminal, term_type) = if io::stdin().is_terminal() {
+            open_stdin()?
         } else {
-            TermType::Tty
+            (open_terminal(TTY_PATH)?, TermType::Tty)
         };
-        let mut options = OpenOptions::new();
-        options
-            .read(true)
-            .custom_flags(OFlags::NONBLOCK.bits() as i32);
-        let terminal = SharedFd::new(options.open(term_type.path())?);
+        let terminal = SharedFd::new(terminal);
         let termios = tcgetattr(&terminal)?;
 
         // liburing issue #1185 found that setting O_NONBLOCK at open time was
@@ -79,11 +165,14 @@ impl EventSource {
         let flags = fcntl_getfl(&terminal)?;
         fcntl_setfl(&terminal, flags | OFlags::NONBLOCK)?;
 
-        let input = Input::new(terminal.clone(), runtime, term_type)?;
+        let input = Input::new(terminal.clone(), runtime, term_type).inspect_err(|_| {
+            let _ = fcntl_setfl(&terminal, flags);
+        })?;
 
         Ok(Self {
             input,
             terminal,
+            flags,
             parser: Parser::new(!termios.local_modes.contains(LocalModes::ICANON)),
             escape_timer: None,
             resize: resize_listener(),
@@ -132,6 +221,13 @@ impl EventSource {
             size.ws_col,
             size.ws_row,
         )))))
+    }
+}
+
+impl Drop for EventSource {
+    fn drop(&mut self) {
+        // The terminal may be shared with stdin if it cannot be opened.
+        let _ = fcntl_setfl(&self.terminal, self.flags);
     }
 }
 

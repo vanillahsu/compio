@@ -28,6 +28,9 @@ futures-core = { workspace = true }
 rustix = { workspace = true, features = ["fs", "process", "termios"] }
 compio-runtime = { workspace = true, features = ["time"] }
 
+[target.'cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))'.dependencies]
+libc = { workspace = true }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
   "Win32_Foundation",
@@ -40,3 +43,6 @@ windows-sys = { workspace = true, features = [
 [dev-dependencies]
 compio-macros = { workspace = true }
 futures-util = { workspace = true }
+
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { workspace = true, features = ["fs", "pty", "stdio"] }
