@@ -2,10 +2,7 @@ use std::{
     io,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     pin::Pin,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     task::{Context, Poll, Waker, ready},
     thread,
     time::{Duration, Instant},
@@ -131,33 +128,39 @@ impl<R> Future for SpawnHandle<R> {
 #[derive(Debug)]
 struct Workers {
     receiver: Receiver<Job>,
-    count: AtomicUsize,
+    /// The number of workers. A worker is added after its thread is created,
+    /// and removed after it finds that the queue is empty, both with the lock
+    /// held. Hence a queued job is always taken if there's a worker.
+    count: Mutex<usize>,
     limit: usize,
     timeout: Duration,
 }
 
 impl Workers {
-    fn try_reserve(&self) -> bool {
-        if self.receiver.is_empty() {
-            return false;
-        }
-
-        self.count
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                (n < self.limit).then_some(n + 1)
-            })
-            .is_ok()
+    fn count(&self) -> MutexGuard<'_, usize> {
+        self.count.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn grow(self: &Arc<Self>) {
-        if !self.try_reserve() {
+        if self.receiver.is_empty() {
             return;
         }
 
+        let mut count = self.count();
+        if *count >= self.limit {
+            return;
+        }
         let workers = self.clone();
-        if let Err(e) = thread::Builder::new().spawn(move || workers.run()) {
-            self.count.fetch_sub(1, Ordering::SeqCst);
-            panic!("failed to spawn a blocking worker: {e}");
+        match spawn_thread(move || workers.run()) {
+            Ok(()) => *count += 1,
+            // There are too many threads, but a worker will take the job.
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock && *count > 0 => {
+                warn!("failed to spawn a blocking worker: {e}");
+            }
+            Err(e) => {
+                drop(count);
+                panic!("failed to spawn a blocking worker: {e}");
+            }
         }
     }
 
@@ -169,19 +172,29 @@ impl Workers {
                 }
             }));
 
-            // A submitter may have seen a full pool as we timed out. Release
-            // the slot before checking the queue, then reuse this thread if
-            // we can reclaim it.
-            self.count.fetch_sub(1, Ordering::SeqCst);
+            let mut count = self.count();
             if let Err(panic) = result {
+                *count -= 1;
+                drop(count);
                 self.grow();
                 resume_unwind(panic);
             }
-            if !self.try_reserve() {
+            // A submitter may have seen a full pool as we timed out. Check the
+            // queue again before leaving.
+            if self.receiver.is_empty() {
+                *count -= 1;
                 return;
             }
         }
     }
+}
+
+fn spawn_thread(f: impl FnOnce() + Send + 'static) -> io::Result<()> {
+    #[cfg(test)]
+    if tests::FAIL_TO_SPAWN.get() {
+        return Err(io::ErrorKind::WouldBlock.into());
+    }
+    thread::Builder::new().spawn(f).map(drop)
 }
 
 /// A thread pool to perform blocking operations in other threads.
@@ -201,7 +214,7 @@ impl<C: Callback> AsyncifyPool<C> {
             callback,
             workers: Arc::new(Workers {
                 receiver,
-                count: AtomicUsize::new(0),
+                count: Mutex::new(0),
                 limit: thread_limit,
                 timeout: recv_timeout,
             }),
@@ -253,7 +266,8 @@ impl<C: Callback> AsyncifyPool<C> {
     ///
     /// # Panics
     ///
-    /// Panics if the pool's thread limit is zero.
+    /// Panics if the pool's thread limit is zero, or if no worker is running
+    /// and the thread for it cannot be created.
     pub fn dispatch<D: Dispatchable>(&self, task: D) -> C::Handle<D::Output>
     where
         C: Callback<Input<D::Output> = thread::Result<D::Output>>,
@@ -366,5 +380,72 @@ impl AsyncifyPool<CompletionQueue> {
             ready = true;
         }
         ready
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    thread_local! {
+        pub(super) static FAIL_TO_SPAWN: Cell<bool> = const { Cell::new(false) };
+    }
+
+    const TIMEOUT: Duration = Duration::from_secs(10);
+
+    /// The running worker does the jobs if no more threads can be created.
+    #[test]
+    fn too_many_threads() {
+        let (tx, rx) = unbounded();
+        let pool = AsyncifyPool::new(4, TIMEOUT, tx);
+        let (release, wait) = unbounded::<()>();
+        pool.dispatch(move || {
+            _ = wait.recv();
+            0
+        });
+        FAIL_TO_SPAWN.set(true);
+        for i in 1..=8 {
+            pool.dispatch(move || i);
+        }
+        drop(release);
+        let mut results = (0..9)
+            .map(|_| rx.recv_timeout(TIMEOUT).unwrap().unwrap())
+            .collect::<Vec<_>>();
+        results.sort();
+        assert_eq!(results, (0..9).collect::<Vec<_>>());
+        FAIL_TO_SPAWN.set(false);
+    }
+
+    /// The worker may exit at the same time, but no job is lost.
+    #[test]
+    fn too_many_threads_with_exiting_worker() {
+        for i in 0..400 {
+            let (tx, rx) = unbounded();
+            let pool = AsyncifyPool::new(2, Duration::from_micros(50), tx);
+            pool.dispatch(|| 0);
+            assert_eq!(rx.recv_timeout(TIMEOUT).unwrap().unwrap(), 0);
+            FAIL_TO_SPAWN.set(true);
+            for _ in 0..20 {
+                // Dispatch when the worker is about to exit.
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_nanos(40_000 + i * 200) {}
+                let res = catch_unwind(AssertUnwindSafe(|| pool.dispatch(|| 1)));
+                if res.is_err() {
+                    break;
+                }
+                assert_eq!(rx.recv_timeout(TIMEOUT).unwrap().unwrap(), 1);
+            }
+            FAIL_TO_SPAWN.set(false);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "failed to spawn a blocking worker")]
+    fn no_worker() {
+        let pool = AsyncifyPool::new(1, TIMEOUT, Oneshot);
+        FAIL_TO_SPAWN.set(true);
+        _ = pool.dispatch(|| ());
     }
 }
