@@ -220,10 +220,7 @@ impl Extra {
         if let Some(nonempty) = self.as_poll().sock_nonempty {
             return Ok(nonempty);
         }
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "the state of the socket is unknown",
-        ))
+        Err(io::ErrorKind::Unsupported.into())
     }
 }
 
