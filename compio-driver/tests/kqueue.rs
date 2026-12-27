@@ -1237,6 +1237,30 @@ fn undispatched_event_after_cancelled() {
     }
 }
 
+/// A receive with flags doesn't tell whether the socket is empty, even if it is
+/// cancelled.
+#[test]
+fn cancel_recv_with_flags() {
+    let mut driver = Proactor::new().unwrap();
+    for (flags, drained) in [(RecvFlags::empty(), true), (RecvFlags::PEEK, false)] {
+        let (fd, _peer) = pair();
+        let op = Recv::new(fd.clone(), Vec::with_capacity(16), flags);
+        let key = submit(&mut driver, op);
+        driver.poll(Some(Duration::ZERO)).ok();
+        assert!(driver.cancel(key).is_none());
+        driver.poll(Some(TIMEOUT)).unwrap();
+        assert_eq!(fd.drained.get(), drained);
+
+        let (fd, _peer) = pair();
+        let bufs = [Vec::with_capacity(16)];
+        let key = submit(&mut driver, RecvVectored::new(fd.clone(), bufs, flags));
+        driver.poll(Some(Duration::ZERO)).ok();
+        assert!(driver.cancel(key).is_none());
+        driver.poll(Some(TIMEOUT)).unwrap();
+        assert_eq!(fd.drained.get(), drained);
+    }
+}
+
 /// An op should complete even if it is always submitted again before its event
 /// is dispatched, because other fds are ready as well.
 #[test]

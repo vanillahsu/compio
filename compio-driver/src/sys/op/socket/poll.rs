@@ -174,7 +174,11 @@ unsafe impl<T: IoBufMut, S: AsSocketState> OpCode for Recv<T, S> {
         _: &io::Result<usize>,
         extra: &crate::Extra,
     ) {
-        self.fd.set_recv(extra);
+        // A cancelled op reports the socket as empty, but there may be normal
+        // data while it waits for something else, such as `MSG_OOB`.
+        if self.flags.is_empty() {
+            self.fd.set_recv(extra);
+        }
     }
 }
 
@@ -286,7 +290,11 @@ unsafe impl<T: IoVectoredBufMut, S: AsSocketState> OpCode for RecvVectored<T, S>
         _: &io::Result<usize>,
         extra: &crate::Extra,
     ) {
-        self.fd.set_recv(extra);
+        // A cancelled op reports the socket as empty, but there may be normal
+        // data while it waits for something else, such as `MSG_OOB`.
+        if self.flags.is_empty() {
+            self.fd.set_recv(extra);
+        }
     }
 }
 
