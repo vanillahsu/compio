@@ -9,6 +9,8 @@ use std::{
     time::Duration,
 };
 
+use rustix::fs::{FileType, fstat};
+
 use super::op::*;
 use crate::{
     AsyncifyPool, CompletionQueue, Entry,
@@ -115,6 +117,53 @@ pub(crate) fn write_space(fd: BorrowedFd<'_>) -> io::Result<usize> {
         return Ok(usize::MAX);
     }
     Ok(ev.data as _)
+}
+
+/// Whether the fd is a device, but not a terminal.
+fn is_plain_device(fd: RawFd) -> bool {
+    // SAFETY: the fd is only borrowed here, and the calls fail if it is closed.
+    let stat = fstat(unsafe { BorrowedFd::borrow_raw(fd) });
+    stat.is_ok_and(|stat| {
+        matches!(
+            FileType::from_raw_mode(stat.st_mode as _),
+            FileType::CharacterDevice | FileType::BlockDevice
+        )
+    }) && unsafe { libc::isatty(fd) } == 0
+}
+
+/// Whether an op on a device which can't be registered doesn't have to wait.
+fn is_device_ready(fd: RawFd, interest: Interest) -> bool {
+    let events = poll_events(fd, interest);
+    // macOS doesn't support `poll()` for them either, only `select()`.
+    #[cfg(target_vendor = "apple")]
+    if events & libc::POLLNVAL != 0 {
+        return is_selected(fd, interest);
+    }
+    events & !libc::POLLNVAL != 0
+}
+
+/// Whether `select()` reports the fd as ready now. It doesn't support large
+/// fds, which are never ready.
+#[cfg(target_vendor = "apple")]
+fn is_selected(fd: RawFd, interest: Interest) -> bool {
+    if !(0..libc::FD_SETSIZE as RawFd).contains(&fd) {
+        return false;
+    }
+    let mut timeout = libc::timeval {
+        tv_sec: 0,
+        tv_usec: 0,
+    };
+    // SAFETY: the set is valid if it's zeroed, and the fd is in its range.
+    unsafe {
+        let mut set: libc::fd_set = std::mem::zeroed();
+        libc::FD_SET(fd, &mut set);
+        let null = std::ptr::null_mut();
+        let (read, write) = match interest {
+            Interest::Readable => (&raw mut set, null),
+            Interest::Writable => (null, &raw mut set),
+        };
+        libc::select(fd + 1, read, write, null, &mut timeout) == 1
+    }
 }
 
 /// Ops waiting for the same fd and interest, with an inline slot for the first
@@ -654,6 +703,12 @@ impl Driver {
             self.dispatch_fd_event(fd, interest, None);
             return false;
         }
+        // Some devices can't be waited for, such as `/dev/urandom`, and
+        // `/dev/null` on macOS. Most of them are always ready like regular
+        // files, but not all, such as `/dev/sysmouse`. macOS also rejects
+        // `/dev/tty`, but reading it blocks.
+        let unsupported =
+            matches!(code, libc::EINVAL | libc::ENODEV | libc::EOPNOTSUPP) && is_plain_device(fd);
         // None of the waiters could be woken by the kernel.
         while let Some(key) = self
             .slots
@@ -668,10 +723,19 @@ impl Driver {
                 .iter()
                 .map(|t| t.arg.fd)
                 .collect();
+            let single = fds.len() == 1;
             for fd in fds {
                 self.remove_one(&key, fd);
             }
-            Entry::new(key, Err(io::Error::from_raw_os_error(code))).notify();
+            let mut res = Poll::Pending;
+            if unsupported && single && is_device_ready(fd, interest) {
+                res = key.borrow().carrier.operate();
+            }
+            let res = match res {
+                Poll::Ready(res) => res,
+                Poll::Pending => Err(io::Error::from_raw_os_error(code)),
+            };
+            Entry::new(key, res).notify();
         }
         false
     }

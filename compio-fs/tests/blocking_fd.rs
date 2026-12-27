@@ -206,6 +206,7 @@ fn write_closed_pipe() {
 ))]
 mod kqueue {
     use std::{
+        fs::File,
         os::fd::{AsRawFd, FromRawFd},
         ptr::null_mut,
     };
@@ -236,6 +237,27 @@ mod kqueue {
         });
     }
 
+    /// `kqueue` doesn't support some of them, depending on the platform.
+    #[test]
+    fn devices() {
+        run(|| async {
+            let null = File::options().write(true).open("/dev/null").unwrap();
+            let mut null = async_fd(null);
+            null.write_all(data(LEN)).await.unwrap();
+            let bufs: [_; 2] = [data(100), data(100)];
+            null.write_vectored_all(bufs).await.unwrap();
+
+            for path in ["/dev/zero", "/dev/urandom", "/dev/random"] {
+                let mut file = async_fd(File::open(path).unwrap());
+                let (_, buf) = file.read_exact(Vec::with_capacity(1000)).await.unwrap();
+                assert_eq!(buf.iter().all(|byte| *byte == 0), path == "/dev/zero");
+                let bufs = [Vec::with_capacity(10), Vec::with_capacity(10)];
+                let (len, _) = file.read_vectored(bufs).await.unwrap();
+                assert_eq!(len, 20);
+            }
+        });
+    }
+
     #[test]
     fn write_socket_small_buffer() {
         run(|| async {
@@ -257,6 +279,41 @@ mod kqueue {
             let (_, received) = rx.read_to_end(vec![]).await.unwrap();
             writer.await.unwrap().unwrap();
             assert!(received == data(5000));
+        });
+    }
+
+    /// `kqueue` doesn't support them, and they are not ready without any input.
+    #[cfg(any(target_os = "freebsd", target_os = "macos"))]
+    #[test]
+    fn devices_without_input() {
+        run(|| async {
+            for (path, error) in [
+                ("/dev/sysmouse", libc::ENODEV),
+                ("/dev/kbdmux0", libc::ENODEV),
+                ("/dev/auditsessions", libc::EINVAL),
+            ] {
+                // They may not exist, and only root can open them.
+                let Ok(file) = File::open(path) else { continue };
+                let mut file = async_fd(file);
+                let res = timeout(Duration::from_millis(200), file.read(Vec::with_capacity(8)));
+                if let Ok(BufResult(res, _)) = res.await {
+                    assert_eq!(res.unwrap_err().raw_os_error(), Some(error));
+                }
+            }
+        });
+    }
+
+    /// Two ops wait for the same device.
+    #[test]
+    fn concurrent_reads_of_device() {
+        run(|| async {
+            let file = async_fd(File::open("/dev/urandom").unwrap());
+            let (mut a, mut b) = (file.clone(), file);
+            let (a, b) = futures_util::join!(
+                a.read(Vec::with_capacity(16)),
+                b.read(Vec::with_capacity(16))
+            );
+            assert_eq!((a.0.unwrap(), b.0.unwrap()), (16, 16));
         });
     }
 }
