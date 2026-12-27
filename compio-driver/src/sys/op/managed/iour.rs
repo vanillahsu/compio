@@ -14,7 +14,11 @@ use socket2::{SockAddr, SockAddrStorage, socklen_t};
 
 use crate::{
     AsSocketState, BufferPool, BufferRef, Extra, IourOpCode as OpCode, OpEntry, is_op_supported,
-    op::TakeBuffer, sys::pal::set_poll_first,
+    op::TakeBuffer,
+    sys::{
+        op::{msg_recv_flags, msg_return_flags},
+        pal::set_poll_first,
+    },
 };
 
 /// Read a file at specified position into specified buffer.
@@ -310,7 +314,7 @@ impl<C: IoBufMut, S: AsFd> RecvMsgManaged<C, S> {
         flags: RecvFlags,
     ) -> io::Result<Self> {
         Ok(Self {
-            op: RecvFromManaged::new(fd, pool, len, flags)?,
+            op: RecvFromManaged::new(fd, pool, len, msg_recv_flags(flags))?,
             control,
             control_len: 0,
             return_flags: ReturnFlags::empty(),
@@ -341,7 +345,7 @@ unsafe impl<C: IoBufMut, S: AsSocketState> OpCode for RecvMsgManaged<C, S> {
     ) {
         unsafe { self.op.set_result(control, result, extra) };
         self.control_len = control.msg.msg_controllen as _;
-        self.return_flags = ReturnFlags::from_bits_retain(control.msg.msg_flags as _);
+        self.return_flags = msg_return_flags(control.msg.msg_flags as _);
     }
 }
 
@@ -684,7 +688,7 @@ impl RecvMsgMultiResultImpl {
     }
 
     fn flags(&self) -> ReturnFlags {
-        ReturnFlags::from_bits_retain(self.header().flags as _)
+        msg_return_flags(self.header().flags)
     }
 }
 
@@ -717,7 +721,7 @@ impl<S: AsFd> RecvMsgMultiImpl<S> {
         Ok(Self {
             fd,
             buffer_group: buffer_pool.buffer_group()?,
-            flags,
+            flags: msg_recv_flags(flags),
             control_len,
             buffer_pool: buffer_pool.clone(),
             buffer: None,

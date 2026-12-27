@@ -441,6 +441,35 @@ impl<T: IoVectoredBuf, C: IoBuf, S> SendMsg<T, C, S> {
     }
 }
 
+/// The flag which prevents the received fds from being inherited by child
+/// processes, if the platform supports it.
+const CMSG_CLOEXEC: u32 = cfg_select! {
+    any(
+        linux_all,
+        freebsd,
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "illumos",
+    ) => libc::MSG_CMSG_CLOEXEC as _,
+    _ => 0,
+};
+
+/// Add the flags needed to receive control messages.
+pub(crate) fn msg_recv_flags(flags: RecvFlags) -> RecvFlags {
+    flags | RecvFlags::from_bits_retain(CMSG_CLOEXEC)
+}
+
+/// Convert the flags reported by the kernel, which may contain some of the
+/// flags of the call.
+pub(crate) fn msg_return_flags(flags: u32) -> ReturnFlags {
+    let flags = flags & !CMSG_CLOEXEC;
+    // OpenBSD sets `MSG_DONTWAIT` for non-blocking sockets.
+    #[cfg(target_os = "openbsd")]
+    let flags = flags & !(libc::MSG_DONTWAIT as u32);
+    ReturnFlags::from_bits_retain(flags as _)
+}
+
 #[doc(hidden)]
 pub struct RecvMsgControl {
     pub(crate) msg: libc::msghdr,
@@ -471,11 +500,6 @@ impl<T: IoVectoredBufMut, C: IoBufMut, S> RecvMsg<T, C, S> {
     pub(crate) fn update_control(&mut self, control: &RecvMsgControl) {
         self.header.addr_len = control.msg.msg_namelen as _;
         self.control_len = control.msg.msg_controllen as _;
-        let flags = control.msg.msg_flags;
-        // OpenBSD reports the flags of the call as well, and it sets
-        // `MSG_DONTWAIT` for non-blocking sockets.
-        #[cfg(target_os = "openbsd")]
-        let flags = flags & !libc::MSG_DONTWAIT;
-        self.return_flags = ReturnFlags::from_bits_retain(flags as _);
+        self.return_flags = msg_return_flags(control.msg.msg_flags as _);
     }
 }

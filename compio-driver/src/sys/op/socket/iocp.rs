@@ -9,6 +9,11 @@ use windows_sys::Win32::{
 
 use crate::{AsSocketState, OpCode, OpType, sys::op::*};
 
+/// No additional flags are needed to receive control messages.
+pub(crate) fn msg_recv_flags(flags: RecvFlags) -> RecvFlags {
+    flags
+}
+
 const ACCEPT_ADDR_BUFFER_SIZE: usize = std::mem::size_of::<SOCKADDR_STORAGE>() + 16;
 const ACCEPT_BUFFER_SIZE: usize = ACCEPT_ADDR_BUFFER_SIZE * 2;
 

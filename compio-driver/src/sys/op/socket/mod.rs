@@ -252,7 +252,7 @@ impl<T: IoVectoredBufMut, C: IoBufMut, S> RecvMsg<T, C, S> {
             "misaligned control message buffer"
         );
         Self {
-            header: RecvFromHeader::new(fd, flags),
+            header: RecvFromHeader::new(fd, msg_recv_flags(flags)),
             buffer,
             control,
             control_len: 0,

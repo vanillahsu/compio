@@ -145,3 +145,47 @@ async fn write_with_empty_ancillary() {
     let (_, buffer) = server.read_exact(Vec::with_capacity(10)).await.unwrap();
     assert_eq!(buffer, b"helloworld");
 }
+
+/// The received fds should not be inherited by child processes. Apple platforms
+/// have no flag for that.
+#[cfg(all(unix, not(target_vendor = "apple")))]
+#[compio_macros::test]
+async fn received_fd_is_close_on_exec() {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    use compio_io::ancillary::{AncillaryIter, AsyncReadAncillaryManaged, AsyncWriteAncillary};
+
+    fn check(control: &[u8], flags: ReturnFlags) {
+        assert_eq!(flags, ReturnFlags::empty());
+        let message = unsafe { AncillaryIter::new(control) }.next().unwrap();
+        assert_eq!(message.level(), libc::SOL_SOCKET);
+        assert_eq!(message.ty(), libc::SCM_RIGHTS);
+        let fd = unsafe { OwnedFd::from_raw_fd(message.data::<i32>().unwrap()) };
+        let fd_flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
+        assert_eq!(fd_flags, libc::FD_CLOEXEC);
+    }
+
+    let (mut client, mut server) = pair();
+    let file = std::fs::File::open("Cargo.toml").unwrap();
+    for _ in 0..2 {
+        let mut control = AncillaryBuf::<64>::new();
+        control
+            .builder()
+            .push(libc::SOL_SOCKET, libc::SCM_RIGHTS, &file.as_raw_fd())
+            .unwrap();
+        client.write_with_ancillary("x", control).await.unwrap();
+    }
+
+    let ((_, control_len, flags), (_, control)) = server
+        .read_with_ancillary(Vec::with_capacity(1), AncillaryBuf::<64>::new())
+        .await
+        .unwrap();
+    check(&control[..control_len], flags);
+
+    let (_, control, flags) = server
+        .read_managed_with_ancillary(1, AncillaryBuf::<64>::new())
+        .await
+        .unwrap()
+        .unwrap();
+    check(&control, flags);
+}
