@@ -39,7 +39,8 @@ pub enum CallError<M: Message> {
     Full(M),
     /// The actor was stopping or had exited.
     Closed(M),
-    /// The actor handled the request without replying.
+    /// The actor handled the request without replying, or it exited before
+    /// handling the request.
     NoReply,
 }
 

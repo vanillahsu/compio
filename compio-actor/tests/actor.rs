@@ -681,3 +681,175 @@ async fn named_actor_is_hidden_until_startup_succeeds() {
     assert_eq!(handle.await.unwrap(), ActorExit::Stopped);
     Arc::try_unwrap(cluster).ok().unwrap().join().await.unwrap();
 }
+
+/// It handles only one message at a time, and stops or fails after that.
+struct Busy;
+
+#[derive(Debug)]
+struct Occupy {
+    entered: mpsc::Sender<()>,
+    release: Arc<Barrier>,
+    fail: bool,
+}
+
+impl Actor for Busy {
+    type Arguments = ();
+    type Error = &'static str;
+    type State = ();
+
+    async fn pre_start(
+        &self,
+        _myself: &compio_actor::Mailbox<Self>,
+        (): Self::Arguments,
+    ) -> Result<Self::State, Self::Error> {
+        Ok(())
+    }
+}
+
+impl Handler<Occupy> for Busy {
+    async fn handle(
+        &self,
+        myself: &compio_actor::Mailbox<Self>,
+        message: Occupy,
+        _state: &mut Self::State,
+    ) -> Result<(), Self::Error> {
+        message.entered.send(()).unwrap();
+        message.release.wait();
+        if message.fail {
+            return Err("failed");
+        }
+        myself.stop();
+        Ok(())
+    }
+}
+
+impl Handler<Call<Read, usize>> for Busy {
+    async fn handle(
+        &self,
+        _myself: &compio_actor::Mailbox<Self>,
+        message: Call<Read, usize>,
+        _state: &mut Self::State,
+    ) -> Result<(), Self::Error> {
+        _ = message.reply(1);
+        Ok(())
+    }
+}
+
+/// A call in the queue should not wait forever if the actor exits.
+#[compio_macros::test]
+async fn queued_call_fails_if_actor_exits() {
+    for fail in [false, true] {
+        let cluster = cluster();
+        let (mailbox, handle) = cluster.spawn(|| Busy, ()).await.unwrap();
+        let broker = mailbox.broker::<Call<Read, usize>>();
+        let (entered, entered_rx) = mpsc::channel();
+        let release = Arc::new(Barrier::new(2));
+        mailbox
+            .send(Occupy {
+                entered,
+                release: release.clone(),
+                fail,
+            })
+            .unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        // They are queued at the first poll.
+        let release_after = async { _ = release.wait() };
+        let (call, by_broker, ()) = compio_runtime::time::timeout(
+            Duration::from_secs(10),
+            futures_util::future::join3(mailbox.call(Read), broker.call(Read), release_after),
+        )
+        .await
+        .expect("the calls are still waiting");
+        assert_eq!(call, Err(CallError::NoReply));
+        assert_eq!(by_broker, Err(CallError::NoReply));
+
+        let exit = handle.await.unwrap();
+        assert_eq!(matches!(exit, ActorExit::Failed(_)), fail);
+        assert!(mailbox.is_closed());
+        assert_eq!(mailbox.call(Read).await, Err(CallError::Closed(Read)));
+        cluster.join().await.unwrap();
+    }
+}
+
+/// Every call returns, even if it is sent while the actor is exiting.
+#[compio_macros::test]
+async fn calls_race_with_exit() {
+    for _ in 0..100 {
+        let cluster = cluster();
+        let (mailbox, handle) = cluster.spawn(|| Busy, ()).await.unwrap();
+        let callers = (0..4)
+            .map(|_| {
+                let mailbox = mailbox.clone();
+                std::thread::spawn(move || {
+                    compio_runtime::Runtime::new().unwrap().block_on(async {
+                        loop {
+                            let call = mailbox.call(Read);
+                            let res =
+                                compio_runtime::time::timeout(Duration::from_secs(10), call).await;
+                            match res.expect("the call is still waiting") {
+                                Ok(_) | Err(CallError::Full(_)) => {}
+                                Err(_) => break,
+                            }
+                        }
+                    })
+                })
+            })
+            .collect::<Vec<_>>();
+        std::thread::sleep(Duration::from_micros(200));
+        mailbox.stop();
+        handle.await.unwrap();
+        for caller in callers {
+            caller.join().unwrap();
+        }
+        cluster.join().await.unwrap();
+    }
+}
+
+struct PanicOnDrop;
+
+impl Drop for PanicOnDrop {
+    fn drop(&mut self) {
+        panic!("dropped");
+    }
+}
+
+impl Handler<PanicOnDrop> for Busy {
+    async fn handle(
+        &self,
+        _myself: &compio_actor::Mailbox<Self>,
+        _message: PanicOnDrop,
+        _state: &mut Self::State,
+    ) -> Result<(), Self::Error> {
+        unreachable!("the actor has exited")
+    }
+}
+
+/// The panic of a message in the queue doesn't affect the calls behind it.
+#[compio_macros::test]
+async fn queued_message_panics_on_drop() {
+    let cluster = cluster();
+    let (mailbox, handle) = cluster.spawn(|| Busy, ()).await.unwrap();
+    let (entered, entered_rx) = mpsc::channel();
+    let release = Arc::new(Barrier::new(2));
+    mailbox
+        .send(Occupy {
+            entered,
+            release: release.clone(),
+            fail: false,
+        })
+        .unwrap();
+    entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(mailbox.send(PanicOnDrop).is_ok());
+
+    let release_after = async { _ = release.wait() };
+    let (call, ()) = compio_runtime::time::timeout(
+        Duration::from_secs(10),
+        futures_util::future::join(mailbox.call(Read), release_after),
+    )
+    .await
+    .expect("the call is still waiting");
+    assert_eq!(call, Err(CallError::NoReply));
+    assert_eq!(handle.await.unwrap(), ActorExit::Stopped);
+    cluster.join().await.unwrap();
+}

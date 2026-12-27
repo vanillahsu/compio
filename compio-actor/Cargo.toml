@@ -20,4 +20,4 @@ scoped-tls = { workspace = true }
 
 [dev-dependencies]
 compio-macros = { workspace = true }
-compio-runtime = { workspace = true }
+compio-runtime = { workspace = true, features = ["time"] }

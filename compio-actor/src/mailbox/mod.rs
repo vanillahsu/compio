@@ -9,6 +9,7 @@ use std::{
     any::Any,
     fmt,
     num::NonZeroUsize,
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -20,7 +21,7 @@ pub(crate) use call::call_with;
 pub use call::{Call, Reply};
 #[doc(inline)]
 pub use error::{CallError, DeliverError};
-use flume::{Sender, TrySendError};
+use flume::{Receiver as FlumeReceiver, Sender, TrySendError};
 pub(crate) use name::Name;
 pub(crate) use receiver::{MailboxEvent, Receiver, make_mailbox};
 
@@ -32,8 +33,13 @@ pub const DEFAULT_MAILBOX_CAPACITY: NonZeroUsize = NonZeroUsize::new(64).unwrap(
 struct MailboxInner<A: Actor> {
     name: Option<Name>,
     messages: Sender<Delivering<A>>,
+    /// Used to drop the messages which will never be handled. `flume` keeps
+    /// them as long as there's a sender.
+    undelivered: FlumeReceiver<Delivering<A>>,
     stop: Sender<()>,
     stopping: AtomicBool,
+    /// Whether the actor doesn't receive messages any more.
+    exited: AtomicBool,
     capacity: NonZeroUsize,
 }
 
@@ -52,7 +58,31 @@ impl<A: Actor> MailboxInner<A> {
             .map_err(|error| match error {
                 TrySendError::Full(message) => DeliverError::Full(message.recover::<M>()),
                 TrySendError::Disconnected(message) => DeliverError::Closed(message.recover::<M>()),
-            })
+            })?;
+        // The actor may have exited after the check above. Either it sees the
+        // message in the queue, or the flag is visible here.
+        if self.exited.load(Ordering::SeqCst) {
+            self.drop_undelivered();
+        }
+        Ok(())
+    }
+
+    /// The actor has exited. Drop the messages in the queue, so that the
+    /// callers don't wait for their replies.
+    fn exit(&self) {
+        self.exited.store(true, Ordering::SeqCst);
+        self.drop_undelivered();
+    }
+
+    fn drop_undelivered(&self) {
+        for message in self.undelivered.try_iter() {
+            // The panic of a message should neither keep the messages behind
+            // it, nor abort the process if the actor is panicking.
+            if let Err(panic) = catch_unwind(AssertUnwindSafe(|| drop(message))) {
+                // Dropping the payload may panic as well.
+                std::mem::forget(panic);
+            }
+        }
     }
 
     fn stop(&self) -> bool {
@@ -68,7 +98,7 @@ impl<A: Actor> MailboxInner<A> {
 
     fn is_closed(&self) -> bool {
         self.stopping.load(Ordering::Acquire)
-            || self.messages.is_disconnected()
+            || self.exited.load(Ordering::SeqCst)
             || self.stop.is_disconnected()
     }
 }

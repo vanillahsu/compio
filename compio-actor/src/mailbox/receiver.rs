@@ -12,6 +12,13 @@ use crate::{Actor, actor::Delivering};
 pub(crate) struct Receiver<A: Actor> {
     messages: FlumeReceiver<Delivering<A>>,
     stop: FlumeReceiver<()>,
+    inner: Arc<MailboxInner<A>>,
+}
+
+impl<A: Actor> Drop for Receiver<A> {
+    fn drop(&mut self) {
+        self.inner.exit();
+    }
 }
 
 impl<A: Actor> Receiver<A> {
@@ -44,16 +51,21 @@ pub(crate) fn make_mailbox<A: Actor>(
     let inner = Arc::new(MailboxInner {
         name,
         messages: message_tx,
+        undelivered: message_rx.clone(),
         stop: stop_tx,
         stopping: AtomicBool::new(false),
+        exited: AtomicBool::new(false),
         capacity,
     });
 
     (
-        Mailbox { inner },
+        Mailbox {
+            inner: inner.clone(),
+        },
         Receiver {
             messages: message_rx,
             stop: stop_rx,
+            inner,
         },
     )
 }
