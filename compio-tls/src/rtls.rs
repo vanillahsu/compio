@@ -5,13 +5,13 @@ use std::{
     task::{Context, Poll},
 };
 
-use futures_util::{AsyncRead, AsyncWrite, FutureExt};
+use futures_util::{AsyncRead, AsyncWrite, FutureExt, TryFutureExt};
 use rustls::{
     ServerConfig, ServerConnection,
     server::{Acceptor, ClientHello},
 };
 
-use crate::TlsStream;
+use crate::{TlsStream, alert::flush_alert};
 
 /// A lazy TLS acceptor that performs the initial handshake and allows access to
 /// the [`ClientHello`] message before completing the handshake.
@@ -70,6 +70,8 @@ where
     {
         self.0
             .into_stream_with(config, f)
-            .map(|res| res.map(TlsStream::from))
+            .into_fallible()
+            .map_ok(TlsStream::from)
+            .or_else(|(e, stream)| flush_alert(e, stream))
     }
 }

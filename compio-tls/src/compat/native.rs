@@ -12,7 +12,8 @@ use std::{
 use futures_util::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use native_tls::{Error, HandshakeError, MidHandshakeTlsStream};
 
-use super::common::AllowStd;
+use super::common::{AllowStd, FailedStream};
+use crate::alert::flush_alert;
 
 #[derive(Debug)]
 pub struct TlsStream<S>(native_tls::TlsStream<AllowStd<S>>);
@@ -35,6 +36,7 @@ struct StartedHandshakeFuture<F, S>(Option<StartedHandshakeFutureInner<F, S>>);
 struct StartedHandshakeFutureInner<F, S> {
     f: F,
     stream: S,
+    failed: FailedStream<S>,
 }
 
 struct Guard<'a, S>(&'a mut TlsStream<S>)
@@ -125,16 +127,30 @@ where
         + Unpin,
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let start = StartedHandshakeFuture(Some(StartedHandshakeFutureInner { f, stream }));
+    let failed = FailedStream::new();
+    let start = StartedHandshakeFuture(Some(StartedHandshakeFutureInner {
+        f,
+        stream,
+        failed: failed.clone(),
+    }));
 
-    match start.await {
-        Err(e) => Err(io::Error::other(e)),
+    let res = match start.await {
+        Err(e) => Err(e),
         Ok(StartedHandshake::Done(s)) => Ok(s),
-        Ok(StartedHandshake::Mid(s)) => {
-            let mut stream = MidHandshake(Some(s)).await.map_err(io::Error::other)?;
+        Ok(StartedHandshake::Mid(s)) => MidHandshake(Some(s)).await,
+    };
+    match res {
+        Ok(mut stream) => {
             stream.get_mut().get_mut().finish_handshake();
             stream.flush().await?;
             Ok(stream)
+        }
+        Err(e) => {
+            let e = io::Error::other(e);
+            match failed.take() {
+                Some(stream) => flush_alert(e, stream).await,
+                None => Err(e),
+            }
         }
     }
 }
@@ -155,7 +171,7 @@ where
         ctx: &mut Context<'_>,
     ) -> Poll<Result<StartedHandshake<S>, Error>> {
         let inner = self.0.take().expect("future polled after completion");
-        let stream = AllowStd::new(inner.stream, ctx);
+        let stream = AllowStd::new(inner.stream, inner.failed, ctx);
 
         match (inner.f)(stream) {
             Ok(mut s) => {

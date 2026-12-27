@@ -96,8 +96,12 @@ impl TlsConnector {
                         domain.to_string().try_into().map_err(io::Error::other)?,
                         stream,
                     )
-                    .await?;
-                Ok(TlsStream::from(client))
+                    .into_fallible()
+                    .await;
+                match client {
+                    Ok(client) => Ok(TlsStream::from(client)),
+                    Err((e, stream)) => crate::alert::flush_alert(e, stream).await,
+                }
             }
             #[cfg(feature = "py-dynamic-openssl")]
             TlsConnectorInner::PyDynamicOpenSsl(c) => {
@@ -181,10 +185,10 @@ impl TlsAcceptor {
                 Ok(TlsStream::from(server))
             }
             #[cfg(feature = "rustls")]
-            TlsAcceptorInner::Rustls(c) => {
-                let server = c.accept(stream).await?;
-                Ok(TlsStream::from(server))
-            }
+            TlsAcceptorInner::Rustls(c) => match c.accept(stream).into_fallible().await {
+                Ok(server) => Ok(TlsStream::from(server)),
+                Err((e, stream)) => crate::alert::flush_alert(e, stream).await,
+            },
             #[cfg(feature = "py-dynamic-openssl")]
             TlsAcceptorInner::PyDynamicOpenSsl(a) => {
                 let server = a.accept(stream).await?;

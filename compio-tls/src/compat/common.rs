@@ -3,10 +3,14 @@
 //! * If it is handshaking, `poll_read` will flush the write buffer before
 //!   reading, and `poll_flush` will do nothing.
 //! * After handshaking, it behaves like a normal stream.
+//! * If the handshake fails, the stream is given back through [`FailedStream`],
+//!   because the TLS libraries drop it without flushing the alert.
 
 use std::{
     io::{self, Read, Write},
+    mem::ManuallyDrop,
     pin::Pin,
+    sync::{Arc, Mutex},
     task::{Context, Poll},
 };
 
@@ -91,17 +95,41 @@ impl<S: AsyncWrite> AsyncWrite for OpensslInner<S> {
     }
 }
 
+/// Where [`AllowStd`] leaves the stream if it is dropped while handshaking,
+/// with written data which may not be flushed yet.
+#[derive(Debug)]
+pub struct FailedStream<S>(Arc<Mutex<Option<S>>>);
+
+impl<S> FailedStream<S> {
+    pub fn new() -> Self {
+        Self(Arc::new(Mutex::new(None)))
+    }
+
+    pub fn take(&self) -> Option<S> {
+        self.0.lock().ok()?.take()
+    }
+}
+
+impl<S> Clone for FailedStream<S> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
 #[derive(Debug)]
 pub struct AllowStd<S> {
-    inner: OpensslInner<S>,
+    inner: ManuallyDrop<OpensslInner<S>>,
     context: *mut (),
+    /// `None` after handshaking.
+    failed: Option<FailedStream<S>>,
 }
 
 impl<S> AllowStd<S> {
-    pub fn new(inner: S, cx: &mut Context<'_>) -> Self {
+    pub fn new(inner: S, failed: FailedStream<S>, cx: &mut Context<'_>) -> Self {
         Self {
-            inner: OpensslInner::new(inner),
+            inner: ManuallyDrop::new(OpensslInner::new(inner)),
             context: cx as *mut _ as *mut (),
+            failed: Some(failed),
         }
     }
 
@@ -123,6 +151,20 @@ impl<S> AllowStd<S> {
 
     pub fn finish_handshake(&mut self) {
         self.inner.handshaken = true;
+        self.failed = None;
+    }
+}
+
+impl<S> Drop for AllowStd<S> {
+    fn drop(&mut self) {
+        // SAFETY: `inner` is not used after this.
+        let inner = unsafe { ManuallyDrop::take(&mut self.inner) };
+        if inner.written
+            && let Some(failed) = &self.failed
+            && let Ok(mut slot) = failed.0.lock()
+        {
+            *slot = Some(inner.inner);
+        }
     }
 }
 
@@ -141,7 +183,7 @@ where
         unsafe {
             assert!(!self.context.is_null());
             let waker = &mut *(self.context as *mut _);
-            match f(waker, Pin::new(&mut self.inner)) {
+            match f(waker, Pin::new(&mut *self.inner)) {
                 Poll::Ready(r) => r,
                 Poll::Pending => Err(io::Error::from(io::ErrorKind::WouldBlock)),
             }

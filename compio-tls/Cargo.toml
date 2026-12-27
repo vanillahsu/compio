@@ -32,7 +32,7 @@ pin-project-lite = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 
 [dev-dependencies]
-compio-runtime = { workspace = true, features = ["tokio"] }
+compio-runtime = { workspace = true, features = ["time", "tokio"] }
 compio-macros = { workspace = true }
 compio-net = { workspace = true }
 

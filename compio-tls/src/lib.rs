@@ -19,6 +19,12 @@ pub use native_tls;
 pub use rustls;
 
 mod adapter;
+#[cfg(any(
+    feature = "native-tls",
+    feature = "rustls",
+    feature = "py-dynamic-openssl"
+))]
+mod alert;
 mod maybe;
 mod stream;
 
