@@ -153,6 +153,10 @@ fn empty_buffer_yields_nothing() {
 
 /// The kernel may report the original length of a truncated message.
 #[test]
+#[cfg_attr(
+    all(miri, target_vendor = "apple"),
+    ignore = "libc's Apple CMSG_NXTHDR does an int-to-pointer cast, rejected by strict provenance"
+)]
 fn truncated_message() {
     let mut buf = AncillaryBuf::<128>::new();
     let mut builder = buf.builder();

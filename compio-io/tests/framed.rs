@@ -197,7 +197,13 @@ fn bytes_framed() -> Framed<(), (), BytesCodec, LengthDelimited, Bytes, Bytes, V
 
 #[test]
 fn read_buffer_is_reused() {
-    for (len, count) in [(1000, 16 * 1024), (100_000, 100)] {
+    // Miri is too slow for that much data.
+    let frames = if cfg!(miri) {
+        [(1000, 64), (20_000, 4)]
+    } else {
+        [(1000, 16 * 1024), (100_000, 100)]
+    };
+    for (len, count) in frames {
         let log = Recorder::default();
         let mut data = vec![];
         for i in 0..count {
