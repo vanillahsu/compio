@@ -39,9 +39,11 @@ pin_project! {
     ///
     /// Similar to [`WithCancel`], with the difference that when the
     /// cancel token is triggered, this will also be notified and complete
-    /// with an error without further polling the inner future.
+    /// with an error without further polling the inner future. A stream ends
+    /// after that error.
     pub struct WithCancelFailFast<F: ?Sized> {
         listen: EventListener,
+        ended: bool,
         #[pin]
         future: WithCancel<F>,
     }
@@ -71,6 +73,7 @@ impl<F> WithCancel<F> {
 
         WithCancelFailFast {
             listen,
+            ended: false,
             future: self,
         }
     }
@@ -118,7 +121,7 @@ where
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let mut this = self.project();
 
-        if this.listen.poll_unpin(cx).is_ready() {
+        if this.future.cancel.is_cancelled() || this.listen.poll_unpin(cx).is_ready() {
             return Poll::Ready(Err(Cancelled));
         }
 
@@ -151,7 +154,12 @@ where
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let mut this = self.project();
 
-        if this.listen.poll_unpin(cx).is_ready() {
+        if *this.ended {
+            return Poll::Ready(None);
+        }
+        // The token may have been cancelled before it was listened to.
+        if this.future.cancel.is_cancelled() || this.listen.poll_unpin(cx).is_ready() {
+            *this.ended = true;
             return Poll::Ready(Some(Err(Cancelled)));
         }
 
