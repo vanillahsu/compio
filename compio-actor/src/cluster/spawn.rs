@@ -4,6 +4,7 @@ use std::{
     fmt,
     future::{Future, IntoFuture},
     num::NonZeroUsize,
+    panic::{AssertUnwindSafe, resume_unwind},
     pin::Pin,
     task::{Context, Poll, ready},
 };
@@ -239,22 +240,27 @@ impl Cluster {
                         return Ok(exit);
                     }
 
-                    let exit = run(
+                    let exit = AssertUnwindSafe(run(
                         actor,
                         actor_ref.clone(),
                         receiver,
                         state,
                         supervisor.as_ref(),
-                    )
+                    ))
+                    .catch_unwind()
                     .await;
+                    if exit.is_err() {
+                        actor_ref.begin_stop();
+                    }
                     drop(reg);
                     if let Some(supervisor) = supervisor {
                         match &exit {
-                            ActorExit::Stopped => supervisor.terminated(&actor_ref),
-                            ActorExit::Failed(_) => supervisor.failed(&actor_ref),
+                            Ok(ActorExit::Stopped) => supervisor.terminated(&actor_ref),
+                            Ok(ActorExit::Failed(_)) | Err(_) => supervisor.failed(&actor_ref),
                         }
                     }
-                    Ok(exit)
+                    // The handle still reports the panic.
+                    Ok(exit.unwrap_or_else(|payload| resume_unwind(payload)))
                 })
             })
         };

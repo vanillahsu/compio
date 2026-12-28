@@ -41,7 +41,7 @@ A `ProcessGroup<M>` load-balances one message type across any actors that can pr
 
 ## Supervision
 
-An actor becomes a supervisor by implementing `Handler<SupervisionEvent<Child>>`. Configure a child with `.with_supervisor(&parent)` and the parent receives `ActorStarted` after `post_start` succeeds, then either `ActorTerminated` or `ActorFailed` after the child stopped. Each event contains the child's `Mailbox`, so the handler can stop it, replace it, or apply another policy.
+An actor becomes a supervisor by implementing `Handler<SupervisionEvent<Child>>`. Configure a child with `.with_supervisor(&parent)` and the parent receives `ActorStarted` after `post_start` succeeds, then either `ActorTerminated` or `ActorFailed` after the child stopped. A panicked child is reported as `ActorFailed`. Each event contains the child's `Mailbox`, so the handler can stop it, replace it, or apply another policy.
 
 The child's registered name is released before its terminal event is delivered. A supervisor can therefore use `Cluster::current()` to spawn a replacement under the same name. Supervision events are best-effort casts: they are dropped if the supervisor's mailbox is full or closed.
 

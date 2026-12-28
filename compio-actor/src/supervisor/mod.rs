@@ -86,7 +86,7 @@ pub enum SupervisionEvent<A: Actor> {
     ActorStarted(Mailbox<A>),
     /// The actor stopped normally.
     ActorTerminated(Mailbox<A>),
-    /// The actor exited after a lifecycle or handler error.
+    /// The actor exited after a lifecycle or handler error, or panicked.
     ActorFailed(Mailbox<A>),
 }
 

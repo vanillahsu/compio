@@ -345,3 +345,63 @@ async fn a_supervisor_can_respawn_a_failed_named_actor() {
     assert_eq!(parent_handle.await.unwrap(), ActorExit::Stopped);
     cluster.join().await.unwrap();
 }
+
+#[derive(Debug)]
+struct Panic;
+
+impl Handler<Panic> for Child {
+    async fn handle(
+        &self,
+        _myself: &Mailbox<Self>,
+        Panic: Panic,
+        _state: &mut Self::State,
+    ) -> Result<(), Self::Error> {
+        std::panic::panic_any("child panicked")
+    }
+}
+
+#[compio_macros::test]
+async fn reports_panicked_child() {
+    let cluster = cluster();
+    let (parent, parent_handle) = cluster.spawn(|| Parent, ()).await.unwrap();
+    let (child, child_handle) = cluster
+        .spawn(|| Child, ())
+        .with_supervisor(&parent)
+        .await
+        .unwrap();
+    child.send(Panic).unwrap();
+    // The handle still reports the panic.
+    assert!(child_handle.await.is_err());
+    assert!(child.is_closed());
+    assert_eq!(
+        parent.call(Events).await.unwrap(),
+        [ObservedEvent::Started, ObservedEvent::Failed]
+    );
+
+    parent.stop();
+    assert_eq!(parent_handle.await.unwrap(), ActorExit::Stopped);
+    cluster.join().await.unwrap();
+}
+
+/// The name is released before the event.
+#[compio_macros::test]
+async fn supervisor_can_replace_a_panicked_child() {
+    let cluster = cluster();
+    let (parent, parent_handle) = cluster.spawn(|| RestartingParent, ()).await.unwrap();
+    let (child, child_handle) = cluster
+        .spawn(|| Child, ())
+        .with_name("panicking child")
+        .with_supervisor(&parent)
+        .await
+        .unwrap();
+    child.send(Panic).unwrap();
+    assert!(child_handle.await.is_err());
+
+    let replacement = parent.call(Replacement).await.unwrap();
+    replacement.call(Ready).await.unwrap();
+    replacement.stop();
+    parent.call(WaitForReplacement).await.unwrap();
+    parent.stop();
+    assert_eq!(parent_handle.await.unwrap(), ActorExit::Stopped);
+    cluster.join().await.unwrap();
+}
