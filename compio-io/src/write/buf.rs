@@ -60,6 +60,13 @@ impl<W: AsyncWrite> BufWriter<W> {
         }
         Ok(())
     }
+
+    /// Flush after accepting data. The caller would write the data again if it
+    /// got an error. The unwritten data stays in the buffer, so the next write
+    /// or flush tries again and reports the error.
+    async fn flush_accepted(&mut self) {
+        let _ = self.flush_if_needed().await;
+    }
 }
 
 impl<W: AsyncWrite> AsyncWrite for BufWriter<W> {
@@ -78,7 +85,7 @@ impl<W: AsyncWrite> AsyncWrite for BufWriter<W> {
             })
             .expect("Closure always return Ok");
 
-        (_, buf) = buf_try!(self.flush_if_needed().await, buf);
+        self.flush_accepted().await;
 
         BufResult(Ok(written), buf)
     }
@@ -104,7 +111,7 @@ impl<W: AsyncWrite> AsyncWrite for BufWriter<W> {
             })
             .expect("Closure always return Ok");
 
-        (_, buf) = buf_try!(self.flush_if_needed().await, buf);
+        self.flush_accepted().await;
 
         BufResult(Ok(written), buf)
     }

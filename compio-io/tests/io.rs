@@ -1,8 +1,8 @@
 use std::io::Cursor;
 
 use compio_buf::{
-    BufResult, IntoInner, IoBuf, IoBufMut, IoBufMutExt, IoVectoredBuf, IoVectoredBufMut, SetLenExt,
-    arrayvec::ArrayVec,
+    BufResult, IntoInner, IoBuf, IoBufExt, IoBufMut, IoBufMutExt, IoVectoredBuf, IoVectoredBufMut,
+    SetLenExt, arrayvec::ArrayVec,
 };
 use compio_io::{
     AsyncBufRead, AsyncRead, AsyncReadAt, AsyncReadAtExt, AsyncReadExt, AsyncWrite, AsyncWriteAt,
@@ -937,6 +937,81 @@ fn copy_buffer_grows() {
     assert!(capacities[4..].iter().all(|c| *c == 65536));
     assert!(run(1000, None).iter().all(|c| *c == 8192));
     assert!(run(usize::MAX, Some(4096)).iter().all(|c| *c == 4096));
+}
+
+/// Data accepted by `BufWriter` is written exactly once, even if the writer
+/// fails sometimes.
+#[test]
+fn buf_writer_retry() {
+    #[derive(Default)]
+    struct Unreliable {
+        calls: usize,
+        out: Vec<u8>,
+        kind: Option<std::io::ErrorKind>,
+    }
+
+    impl AsyncWrite for Unreliable {
+        async fn write<T: IoBuf>(&mut self, buf: T) -> BufResult<usize, T> {
+            self.calls += 1;
+            assert!(self.calls < 1000, "the data is written again and again");
+            if let Some(kind) = self.kind
+                && self.calls % 2 == 1
+            {
+                return BufResult(Err(kind.into()), buf);
+            }
+            // Short writes.
+            let len = buf.buf_len().min(5);
+            self.out.extend_from_slice(&buf.as_init()[..len]);
+            BufResult(Ok(len), buf)
+        }
+
+        async fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        async fn shutdown(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    use std::io::ErrorKind;
+
+    let data = (0..200u8).collect::<Vec<_>>();
+    for kind in [ErrorKind::Interrupted, ErrorKind::StorageFull] {
+        for vectored in [false, true] {
+            let inner = Unreliable {
+                kind: Some(kind),
+                ..Default::default()
+            };
+            let mut writer = BufWriter::with_capacity(16, inner);
+            let mut errors = 0;
+            block_on(async {
+                let mut pos = 0;
+                while pos < data.len() {
+                    let chunk = data[pos..(pos + 12).min(data.len())].to_vec();
+                    let res = if vectored {
+                        writer.write_vectored([chunk]).await.0
+                    } else {
+                        writer.write(chunk).await.0
+                    };
+                    match res {
+                        Ok(n) => pos += n,
+                        Err(e) => {
+                            assert_eq!(e.kind(), kind);
+                            errors += 1;
+                        }
+                    }
+                }
+                while let Err(e) = writer.flush().await {
+                    assert_eq!(e.kind(), kind);
+                    errors += 1;
+                }
+            });
+            assert_eq!(writer.into_inner().out, data);
+            // `Interrupted` is retried, and the others are reported.
+            assert_eq!(errors > 0, kind == ErrorKind::StorageFull);
+        }
+    }
 }
 
 /// `copy_bidirectional` only stops the other direction if the connection is

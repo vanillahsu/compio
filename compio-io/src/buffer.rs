@@ -242,7 +242,11 @@ impl<B: IoBufMut> Buffer<B> {
         }
         let mut total = 0;
         loop {
-            let written = self.with(|inner| writer.write(inner)).await?;
+            let written = match self.with(|inner| writer.write(inner)).await {
+                Ok(written) => written,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
             if written == 0 {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::WriteZero,
