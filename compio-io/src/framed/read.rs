@@ -7,17 +7,26 @@ use compio_buf::{BufResult, IntoInner, IoBufExt, IoBufMut};
 use futures_util::Stream;
 
 use super::*;
-use crate::{AsyncReadExt, PinBoxFuture, buffer::Buffer, framed::frame::Framer};
+use crate::{
+    AsyncReadExt, PinBoxFuture, buffer::Buffer, framed::frame::Framer, util::DEFAULT_BUF_SIZE,
+};
 
 /// The buffer doesn't grow for more frames in a read beyond this capacity. It
 /// still grows if a frame is larger.
 const MAX_GROWTH: usize = 64 * 1024;
+
+/// The free space for each read at least.
+const MIN_RESERVE: usize = 16;
 
 type ReadResult<B> = BufResult<usize, Buffer<B>>;
 
 pub struct State<Io, B> {
     inner: StateInner<Io, B>,
     eof: bool,
+    /// Whether the last read filled the buffer.
+    filled: bool,
+    /// The capacity to reserve before the first read.
+    initial: usize,
 }
 
 impl<Io> State<Io, Vec<u8>> {
@@ -25,6 +34,8 @@ impl<Io> State<Io, Vec<u8>> {
         State {
             inner: StateInner::Configuring(None, Some(Buffer::new())),
             eof: false,
+            filled: false,
+            initial: DEFAULT_BUF_SIZE,
         }
     }
 }
@@ -37,6 +48,8 @@ impl<Io, B> State<Io, B> {
         State {
             inner: StateInner::Configuring(Some(io), b),
             eof: false,
+            filled: false,
+            initial: self.initial,
         }
     }
 
@@ -47,6 +60,8 @@ impl<Io, B> State<Io, B> {
         State {
             inner: StateInner::Configuring(io, Some(Buffer::new_with(buf))),
             eof: false,
+            filled: false,
+            initial: MIN_RESERVE,
         }
     }
 }
@@ -110,8 +125,9 @@ where
                         return Poll::Ready(Some(decoded));
                     }
 
-                    buf.compact(MAX_GROWTH);
-                    buf.reserve(16);
+                    buf.compact(this.read_state.filled, MAX_GROWTH);
+                    buf.reserve(this.read_state.initial);
+                    this.read_state.initial = MIN_RESERVE;
 
                     let fut = Box::pin(async move {
                         let res = buf.with(|buf| io.append(buf)).await;
@@ -121,7 +137,8 @@ where
                     this.read_state.inner = StateInner::Reading(fut)
                 }
                 StateInner::Reading(fut) => {
-                    let (io, BufResult(res, buf)) = ready!(fut.poll_unpin(cx));
+                    let (io, BufResult(res, mut buf)) = ready!(fut.poll_unpin(cx));
+                    this.read_state.filled = buf.is_full();
                     this.read_state.inner = StateInner::Idle(Some((io, buf)));
                     if res? == 0 {
                         // It's the second time EOF is reached, return None

@@ -125,6 +125,12 @@ impl<B: IoBufMut> Buffer<B> {
         self.buf().is_empty()
     }
 
+    /// There is no free space in the underlying buffer.
+    #[inline]
+    pub(crate) fn is_full(&mut self) -> bool {
+        self.buf().buf_len() == self.capacity()
+    }
+
     /// The capacity of the whole buffer.
     #[inline]
     pub(crate) fn capacity(&mut self) -> usize {
@@ -163,25 +169,26 @@ impl<B: IoBufMut> Buffer<B> {
     }
 
     /// Move the remaining data to the front, to reuse the space of the consumed
-    /// data. If the buffer was full, there is probably more data to read, so
-    /// also grow the buffer, until it reaches the given capacity.
-    pub(crate) fn compact(&mut self, max_capacity: usize) {
+    /// data. If the last read filled the buffer, there is probably more data to
+    /// read, so also double the capacity, until it reaches the given one.
+    pub(crate) fn compact(&mut self, filled: bool, max_capacity: usize) {
         let inner = self.take_inner();
         let pos = inner.begin();
         let mut buf = inner.into_inner();
-        let len = buf.as_init().len();
+        let mut len = buf.as_init().len();
         if pos > 0 && pos <= len {
-            let capacity = buf.buf_capacity();
             // SAFETY: `pos..len` is initialized, and so is `0..len - pos` after
             // the move.
             unsafe {
                 buf.copy_within(pos..len, 0);
                 buf.set_len(len - pos);
             }
-            if len == capacity && capacity < max_capacity {
-                // It's fine if the buffer cannot grow.
-                let _ = buf.reserve(capacity);
-            }
+            len -= pos;
+        }
+        let capacity = buf.buf_capacity();
+        if filled && capacity < max_capacity {
+            // It's fine if the buffer cannot grow.
+            let _ = buf.reserve(capacity * 2 - len);
         }
         self.restore_inner(buf.slice(..));
     }

@@ -293,3 +293,73 @@ fn read_with_fixed_capacity() {
         assert!(framed.next().await.is_none());
     });
 }
+
+/// Each read fills the buffer if there is enough data. Counts the reads.
+struct Source {
+    data: Cursor<Vec<u8>>,
+    reads: Rc<RefCell<Vec<usize>>>,
+}
+
+impl Source {
+    fn new(data: Vec<u8>) -> (Self, Rc<RefCell<Vec<usize>>>) {
+        let reads = Rc::new(RefCell::new(vec![]));
+        let source = Self {
+            data: Cursor::new(data),
+            reads: reads.clone(),
+        };
+        (source, reads)
+    }
+}
+
+impl AsyncRead for Source {
+    async fn read<B: IoBufMut>(&mut self, buf: B) -> BufResult<usize, B> {
+        let BufResult(res, buf) = self.data.read(buf).await;
+        self.reads.borrow_mut().push(*res.as_ref().unwrap());
+        BufResult(res, buf)
+    }
+}
+
+/// The buffer should grow, even if the frames end exactly at its end.
+#[test]
+fn framed_reads() {
+    const COUNT: usize = if cfg!(miri) { 1000 } else { 20_000 };
+
+    let mut frame = [1; 64];
+    frame[..4].copy_from_slice(&60u32.to_be_bytes());
+
+    // The default buffer, and a small one of the user.
+    for (buf, max_reads) in [(None, 30), (Some(64), 40)] {
+        let (source, reads) = Source::new(frame.repeat(COUNT));
+        let mut framed = Framed::symmetric::<Bytes>(BytesCodec::new(), LengthDelimited::new());
+        if let Some(buf) = buf {
+            framed = framed.with_buffer(Vec::with_capacity(buf), vec![]);
+        }
+        let mut framed = framed.with_reader(source);
+        block_on(async {
+            for _ in 0..COUNT {
+                assert_eq!(framed.next().await.unwrap().unwrap(), frame[4..]);
+            }
+            assert!(framed.next().await.is_none());
+        });
+        let reads = reads.borrow();
+        assert!(reads.len() < max_reads, "{} reads", reads.len());
+        assert!(reads.iter().all(|n| *n <= 65536), "{reads:?}");
+    }
+}
+
+#[test]
+fn bytes_framed_reads() {
+    const LEN: usize = if cfg!(miri) { 1 << 17 } else { 1 << 20 };
+
+    let data = (0..LEN).map(|i| (i / 7) as u8).collect::<Vec<_>>();
+    let (source, reads) = Source::new(data.clone());
+    let mut framed = Framed::new_bytes().with_reader(source);
+    let mut out = vec![];
+    block_on(async {
+        while let Some(bytes) = framed.next().await {
+            out.extend_from_slice(&bytes.unwrap());
+        }
+    });
+    assert!(out == data);
+    assert!(reads.borrow().len() < 30, "{:?}", reads.borrow());
+}
