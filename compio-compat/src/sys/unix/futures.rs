@@ -1,4 +1,4 @@
-use std::{io, ops::Deref, time::Duration};
+use std::{future::poll_fn, io, ops::Deref, task::Poll, time::Duration};
 
 use async_io::Async;
 use compio_runtime::Runtime;
@@ -15,6 +15,22 @@ impl Adapter for FuturesAdapter {
     }
 
     async fn wait(&self, timeout: Option<Duration>) -> io::Result<()> {
+        // A zero timeout expires at the first poll. Give way to other tasks
+        // once, which also lets `async-io` poll its own driver.
+        if timeout == Some(Duration::ZERO) {
+            let mut yielded = false;
+            poll_fn(|cx| {
+                if yielded {
+                    return Poll::Ready(());
+                }
+                yielded = true;
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            })
+            .await;
+            return Ok(());
+        }
+
         let fut = self.0.readable();
         if let Some(timeout) = timeout {
             let timer = async_io::Timer::after(timeout);

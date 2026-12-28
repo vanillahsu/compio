@@ -73,6 +73,10 @@ name = "burst"
 required-features = ["tokio"]
 
 [[test]]
+name = "futures"
+required-features = ["futures"]
+
+[[test]]
 name = "net"
 required-features = ["tokio"]
 
