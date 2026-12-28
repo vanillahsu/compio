@@ -1,7 +1,7 @@
 use std::io::Cursor;
 
 use compio_buf::{
-    BufResult, IntoInner, IoBuf, IoBufMut, IoVectoredBuf, IoVectoredBufMut, SetLenExt,
+    BufResult, IntoInner, IoBuf, IoBufMut, IoBufMutExt, IoVectoredBuf, IoVectoredBufMut, SetLenExt,
     arrayvec::ArrayVec,
 };
 use compio_io::{
@@ -883,4 +883,58 @@ fn read_vectored_past_end() {
         let (len, _) = cursor.read_vectored([vec![0u8; 4]]).await.unwrap();
         assert_eq!(len, 0);
     })
+}
+
+/// The buffer of `copy` grows only if the reader fills it.
+#[test]
+fn copy_buffer_grows() {
+    use compio_io::util::{copy, copy_with_size};
+
+    struct Source {
+        left: usize,
+        max: usize,
+        capacities: Vec<usize>,
+    }
+
+    impl AsyncRead for Source {
+        async fn read<B: IoBufMut>(&mut self, mut buf: B) -> BufResult<usize, B> {
+            let capacity = buf.buf_capacity();
+            self.capacities.push(capacity);
+            let len = self.left.min(self.max).min(capacity);
+            self.left -= len;
+            // SAFETY: Only initialized bytes are written.
+            let slice = unsafe { buf.as_uninit() };
+            for byte in &mut slice[..len] {
+                byte.write(5);
+            }
+            unsafe { buf.set_len(len) };
+            BufResult(Ok(len), buf)
+        }
+    }
+
+    const LEN: usize = if cfg!(miri) { 1 << 17 } else { 1 << 20 };
+
+    let run = |max, size| {
+        let mut source = Source {
+            left: LEN,
+            max,
+            capacities: vec![],
+        };
+        let mut out = vec![];
+        let res = block_on(async {
+            match size {
+                Some(size) => copy_with_size(&mut source, &mut out, size).await,
+                None => copy(&mut source, &mut out).await,
+            }
+        });
+        assert_eq!(res.unwrap(), LEN as u64);
+        assert!(out == [5; LEN]);
+        source.capacities
+    };
+
+    let capacities = run(usize::MAX, None);
+    assert_eq!(capacities[..4], [8192, 16384, 32768, 65536]);
+    assert!(capacities[4..].iter().all(|c| *c == 65536));
+    assert!(run(1000, None).iter().all(|c| *c == 8192));
+    assert!(run(usize::MAX, Some(4096)).iter().all(|c| *c == 4096));
 }
