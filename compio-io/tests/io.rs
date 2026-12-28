@@ -938,3 +938,80 @@ fn copy_buffer_grows() {
     assert!(run(1000, None).iter().all(|c| *c == 8192));
     assert!(run(usize::MAX, Some(4096)).iter().all(|c| *c == 4096));
 }
+
+/// `copy_bidirectional` only stops the other direction if the connection is
+/// lost.
+#[test]
+fn copy_bidirectional_read_error() {
+    use std::io::ErrorKind;
+
+    use compio_io::util::copy_bidirectional;
+
+    #[cfg(windows)]
+    const RESET: i32 = 10054;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const RESET: i32 = 104;
+    #[cfg(any(target_os = "illumos", target_os = "solaris"))]
+    const RESET: i32 = 131;
+    #[cfg(not(any(
+        windows,
+        target_os = "linux",
+        target_os = "android",
+        target_os = "illumos",
+        target_os = "solaris"
+    )))]
+    const RESET: i32 = 54;
+
+    struct Fail(fn() -> std::io::Error);
+
+    impl AsyncRead for Fail {
+        async fn read<B: IoBufMut>(&mut self, buf: B) -> BufResult<usize, B> {
+            BufResult(Err((self.0)()), buf)
+        }
+    }
+
+    /// Yields before each read.
+    struct Slow(Cursor<Vec<u8>>);
+
+    impl AsyncRead for Slow {
+        async fn read<B: IoBufMut>(&mut self, buf: B) -> BufResult<usize, B> {
+            let mut yielded = false;
+            std::future::poll_fn(|cx| {
+                if std::mem::replace(&mut yielded, true) {
+                    return std::task::Poll::Ready(());
+                }
+                cx.waker().wake_by_ref();
+                std::task::Poll::Pending
+            })
+            .await;
+            self.0.read(buf).await
+        }
+    }
+
+    // The errors of the system, of a protocol like QUIC, and of TLS.
+    let os: fn() -> _ = || std::io::Error::from_raw_os_error(RESET);
+    let quic: fn() -> _ = || std::io::Error::new(ErrorKind::ConnectionReset, "stream");
+    let tls: fn() -> _ = || ErrorKind::UnexpectedEof.into();
+    assert_eq!(os().kind(), ErrorKind::ConnectionReset);
+    for (error, stops) in [(os, true), (quic, false), (tls, false)] {
+        let kind = error().kind();
+        for first in [true, false] {
+            let failed = (Fail(error), vec![]);
+            let healthy = (Slow(Cursor::new(vec![3; 100])), vec![]);
+            let (fail, other) = block_on(async {
+                if first {
+                    copy_bidirectional(failed, healthy).await
+                } else {
+                    let (a, b) = copy_bidirectional(healthy, failed).await;
+                    (b, a)
+                }
+            });
+            assert_eq!(fail.unwrap_err().kind(), kind);
+            if stops {
+                assert_eq!(other.unwrap_err().kind(), kind);
+            } else {
+                assert_eq!(other.unwrap(), 100);
+            }
+        }
+    }
+}
