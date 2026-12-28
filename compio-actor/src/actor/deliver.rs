@@ -1,11 +1,17 @@
 use std::{any::Any, future::Future, pin::Pin};
 
+use compio_runtime::yield_now;
+
 use super::{Actor, ActorExit, Handler, Message};
 use crate::{
     Mailbox,
     mailbox::{MailboxEvent, Receiver},
     supervisor::Supervision,
 };
+
+/// The number of messages to handle before giving way to other tasks. The
+/// mailbox may never be empty, so waiting for a message is not enough.
+const MAX_MESSAGES: usize = 32;
 
 type DeliveryFuture<'a, E> = Pin<Box<dyn Future<Output = Result<(), E>> + 'a>>;
 
@@ -88,12 +94,18 @@ pub(crate) async fn run<A: Actor>(
             if let Some(supervision) = supervision {
                 supervision.started(&myself);
             }
+            let mut handled = 0;
             loop {
+                if handled == MAX_MESSAGES {
+                    handled = 0;
+                    yield_now().await;
+                }
                 match receiver.recv().await {
                     MailboxEvent::Message(message) => {
                         if let Err(error) = message.deliver_to(&actor, &myself, &mut state).await {
                             break ActorExit::Failed(error);
                         }
+                        handled += 1;
                     }
                     MailboxEvent::Stop => break ActorExit::Stopped,
                 }

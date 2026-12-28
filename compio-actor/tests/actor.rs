@@ -855,3 +855,81 @@ async fn queued_message_panics_on_drop() {
     assert_eq!(handle.await.unwrap(), ActorExit::Stopped);
     cluster.join().await.unwrap();
 }
+
+struct Endless {
+    stop: Arc<AtomicBool>,
+    handled: Arc<AtomicUsize>,
+}
+
+#[derive(Debug)]
+struct Again;
+
+impl Actor for Endless {
+    type Arguments = ();
+    type Error = Infallible;
+    type State = ();
+
+    async fn pre_start(
+        &self,
+        _myself: &compio_actor::Mailbox<Self>,
+        (): Self::Arguments,
+    ) -> Result<Self::State, Self::Error> {
+        Ok(())
+    }
+}
+
+impl Handler<Again> for Endless {
+    async fn handle(
+        &self,
+        myself: &compio_actor::Mailbox<Self>,
+        message: Again,
+        _state: &mut Self::State,
+    ) -> Result<(), Self::Error> {
+        self.handled.fetch_add(1, Ordering::Relaxed);
+        if !self.stop.load(Ordering::Relaxed) {
+            myself.send(message).ok();
+        }
+        Ok(())
+    }
+}
+
+/// An actor whose mailbox is never empty doesn't block the other tasks of the
+/// worker.
+#[compio_macros::test]
+async fn busy_mailbox_gives_way() {
+    let cluster = cluster();
+    let stop = Arc::new(AtomicBool::new(false));
+    // Don't hang forever if it fails.
+    let timer = {
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            std::thread::park_timeout(Duration::from_secs(5));
+            stop.store(true, Ordering::Relaxed);
+        })
+    };
+    let handled = Arc::new(AtomicUsize::new(0));
+    let endless = |handled: &Arc<AtomicUsize>| Endless {
+        stop: stop.clone(),
+        handled: handled.clone(),
+    };
+    let actor = endless(&handled);
+    let (busy, handle) = cluster.spawn(move || actor, ()).await.unwrap();
+    busy.send(Again).unwrap();
+    // The worker is busy before the other actor is spawned.
+    while handled.load(Ordering::Relaxed) < 1000 && !stop.load(Ordering::Relaxed) {
+        std::thread::yield_now();
+    }
+
+    // It is started by the same worker.
+    let actor = endless(&handled);
+    let (other, other_handle) = cluster.spawn(move || actor, ()).await.unwrap();
+    assert!(!stop.load(Ordering::Relaxed), "the worker is blocked");
+
+    timer.thread().unpark();
+    timer.join().unwrap();
+    busy.stop();
+    other.stop();
+    assert_eq!(handle.await.unwrap(), ActorExit::Stopped);
+    assert_eq!(other_handle.await.unwrap(), ActorExit::Stopped);
+    cluster.join().await.unwrap();
+}
