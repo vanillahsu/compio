@@ -11,7 +11,7 @@ use std::{
 
 use rustix::fs::{FileType, fstat};
 
-use super::op::*;
+use super::{InlineBudget, catch_submit, op::*};
 use crate::{
     AsyncifyPool, CompletionQueue, Entry,
     sys::{
@@ -297,6 +297,7 @@ pub(crate) struct Driver {
     slots: Vec<FdSlot>,
     pool: AsyncifyPool<CompletionQueue>,
     cancelled: Vec<Entry>,
+    inline_budget: InlineBudget,
     /// The number of AIOs in flight. Their keys are leaked.
     #[cfg(aio)]
     aio: usize,
@@ -353,6 +354,7 @@ impl Driver {
             slots: Vec::new(),
             pool,
             cancelled: Vec::new(),
+            inline_budget: InlineBudget::default(),
             #[cfg(aio)]
             aio: 0,
             drop_timeout: builder.drop_timeout,
@@ -481,6 +483,10 @@ impl Driver {
     }
 
     pub fn cancel(&mut self, key: ErasedKey) {
+        if self.inline_budget.cancel(&key) {
+            self.cancelled.push(Entry::new_cancelled(key));
+            return;
+        }
         let op_type = key.borrow().carrier.op_type();
         match op_type {
             None => {}
@@ -514,11 +520,53 @@ impl Driver {
         }
     }
 
+    /// Whether new ops should be [delayed](Driver::try_delay).
+    #[inline]
+    pub fn should_delay(&self) -> bool {
+        self.inline_budget.is_exhausted()
+    }
+
+    /// See [`InlineBudget::try_delay`].
+    pub fn try_delay(&mut self, key: &ErasedKey) -> bool {
+        self.inline_budget.try_delay(key)
+    }
+
+    /// Submit the ops delayed by the last [`InlineBudget`]. The next poll
+    /// reports the completed ones.
+    pub fn submit_delayed(&mut self) {
+        for _ in 0..self.inline_budget.delayed_len() {
+            let Some(key) = self.inline_budget.pop_delayed() else {
+                break;
+            };
+            if let Poll::Ready(res) = catch_submit(|| self.push(key.clone())) {
+                self.cancelled.push(Entry::new(key, res));
+            }
+        }
+    }
+
+    /// [Submit](Self::submit_delayed) the delayed ops, and report the completed
+    /// ones now.
+    fn dispatch_delayed(&mut self) {
+        if self.inline_budget.has_delayed() {
+            self.submit_delayed();
+            self.poll_completed();
+        }
+    }
+
+    /// Count an op which is completed immediately.
+    #[inline]
+    pub fn completed_inline(&mut self) {
+        self.inline_budget.completed();
+    }
+
     pub fn push(&mut self, key: ErasedKey) -> Poll<io::Result<usize>> {
         let decision = key.borrow().carrier.pre_submit();
         match decision {
             Ok(decision) => self.submit(key, decision),
-            Err(e) => Poll::Ready(Err(e)),
+            Err(e) => {
+                self.completed_inline();
+                Poll::Ready(Err(e))
+            }
         }
     }
 
@@ -552,7 +600,10 @@ impl Driver {
                 }
                 self.submit(key, Decision::Wait(Multi::from_buf([arg])))
             }
-            Decision::Completed(res) => Poll::Ready(Ok(res)),
+            Decision::Completed(res) => {
+                self.completed_inline();
+                Poll::Ready(Ok(res))
+            }
             Decision::Blocking => {
                 self.push_blocking(key);
                 Poll::Pending
@@ -595,6 +646,11 @@ impl Driver {
         });
     }
 
+    /// Whether there is something to do in the next poll without waiting.
+    fn has_completed(&self) -> bool {
+        !self.cancelled.is_empty() || self.inline_budget.has_delayed() || self.pool.has_completed()
+    }
+
     /// Submit the pending changes without waiting. The caller may wait for the
     /// fd of the driver after that, so the kernel has to know all of them.
     pub fn flush(&mut self) -> bool {
@@ -606,7 +662,7 @@ impl Driver {
         }
         let mut need_poll = !self.submit_changes();
         // Pending completions don't make the fd of the driver readable.
-        need_poll |= !self.cancelled.is_empty() || self.pool.has_completed();
+        need_poll |= self.has_completed();
         // Reset the flag at last, as failed ops may have woken the driver.
         self.notify.reset() || need_poll || self.recheck
     }
@@ -947,16 +1003,19 @@ impl Driver {
 
     pub fn poll(&mut self, mut timeout: Option<Duration>) -> io::Result<()> {
         self.inline_ops = 0;
+        self.inline_budget.reset();
         if self.has_events() {
             self.recheck = true;
             self.poll_completed();
             self.dispatch_events();
+            self.dispatch_delayed();
             self.notify.set_awake();
             return Ok(());
         }
 
         let timeout_is_some = timeout.is_some();
-        let has_completed = !self.cancelled.is_empty() || self.pool.has_completed();
+        let has_delayed = self.inline_budget.has_delayed();
+        let has_completed = self.has_completed();
         let need_wait = !self.notify.reset();
         if !need_wait || has_completed {
             timeout = Some(Duration::ZERO);
@@ -977,11 +1036,12 @@ impl Driver {
         // An op may have completed in the thread pool while waiting, whose
         // wakeup has been consumed. Always check the completions.
         let completed = self.poll_completed();
-        if self.events.is_empty() && !completed && !interrupted && timeout_is_some {
+        if self.events.is_empty() && !completed && !has_delayed && !interrupted && timeout_is_some {
             return Err(io::Error::from_raw_os_error(libc::ETIMEDOUT));
         }
 
         self.dispatch_events();
+        self.dispatch_delayed();
         // Clear the notification state to avoid empty loops.
         self.notify.set_awake();
         Ok(())

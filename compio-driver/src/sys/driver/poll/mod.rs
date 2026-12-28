@@ -1,6 +1,9 @@
 mod op;
 pub use op::*;
 
+mod budget;
+use budget::{InlineBudget, catch_submit};
+
 #[cfg(kqueue)]
 mod kqueue;
 #[cfg(kqueue)]
@@ -16,7 +19,7 @@ mod polling_impl {
 
     use polling::{Event, Events, Poller};
 
-    use super::op::*;
+    use super::{InlineBudget, catch_submit, op::*};
     use crate::{
         AsyncifyPool, CompletionQueue, Entry,
         key::BorrowedKey,
@@ -58,6 +61,10 @@ mod polling_impl {
     }
 
     impl FdQueue {
+        fn contains(&self, key: &ErasedKey) -> bool {
+            self.read_queue.contains(key) || self.write_queue.contains(key)
+        }
+
         fn is_empty(&self) -> bool {
             self.read_queue.is_empty() && self.write_queue.is_empty()
         }
@@ -136,6 +143,7 @@ mod polling_impl {
         state: PollState,
         pool: AsyncifyPool<CompletionQueue>,
         cancelled: Vec<Entry>,
+        inline_budget: InlineBudget,
         drop_timeout: Duration,
     }
 
@@ -166,6 +174,7 @@ mod polling_impl {
                 },
                 pool,
                 cancelled: Vec::new(),
+                inline_budget: InlineBudget::default(),
                 drop_timeout: builder.drop_timeout,
             })
         }
@@ -270,6 +279,10 @@ mod polling_impl {
 
         /// Remove one interest from the queue, and emit a cancelled entry.
         fn cancel_one(&mut self, key: ErasedKey, fd: RawFd) -> Option<Entry> {
+            // It may have completed, and the result waits for the next poll.
+            if !self.try_get_queue(fd)?.contains(&key) {
+                return None;
+            }
             self.remove_one(&key, fd)
                 .map_or(None, |_| Some(Entry::new_cancelled(key)))
         }
@@ -281,6 +294,10 @@ mod polling_impl {
         }
 
         pub fn cancel(&mut self, key: ErasedKey) {
+            if self.inline_budget.cancel(&key) {
+                self.cancelled.push(Entry::new_cancelled(key));
+                return;
+            }
             let op_type = key.borrow().carrier.op_type();
             match op_type {
                 None => {}
@@ -305,7 +322,27 @@ mod polling_impl {
 
         pub fn push(&mut self, key: ErasedKey) -> Poll<io::Result<usize>> {
             instrument!(compio_log::Level::TRACE, "push", ?key);
-            match { key.borrow().carrier.pre_submit()? } {
+            if self.inline_budget.is_exhausted() {
+                if self.inline_budget.try_delay(&key) {
+                    return Poll::Pending;
+                }
+                // It should not overtake the delayed ones, such as a shutdown
+                // after a send.
+                self.submit_delayed();
+            }
+            self.push_now(key)
+        }
+
+        fn push_now(&mut self, key: ErasedKey) -> Poll<io::Result<usize>> {
+            let decision = key.borrow().carrier.pre_submit();
+            let decision = match decision {
+                Ok(decision) => decision,
+                Err(e) => {
+                    self.inline_budget.completed();
+                    return Poll::Ready(Err(e));
+                }
+            };
+            match decision {
                 Decision::Wait(args) => {
                     key.borrow()
                         .extra_mut()
@@ -327,7 +364,10 @@ mod polling_impl {
                     }
                     Poll::Pending
                 }
-                Decision::Completed(res) => Poll::Ready(Ok(res)),
+                Decision::Completed(res) => {
+                    self.inline_budget.completed();
+                    Poll::Ready(Ok(res))
+                }
                 Decision::Blocking => {
                     self.push_blocking(key);
                     Poll::Pending
@@ -391,8 +431,37 @@ mod polling_impl {
 
         pub fn flush(&mut self) -> bool {
             // Pending completions don't make the fd of the driver readable.
-            let need_poll = !self.cancelled.is_empty() || self.pool.has_completed();
+            let need_poll = self.has_completed();
             self.state.notify.reset() || need_poll
+        }
+
+        /// Whether there is something to do in the next poll without waiting.
+        fn has_completed(&self) -> bool {
+            !self.cancelled.is_empty()
+                || self.inline_budget.has_delayed()
+                || self.pool.has_completed()
+        }
+
+        /// Submit the ops delayed by the last [`InlineBudget`]. The next poll
+        /// reports the completed ones.
+        fn submit_delayed(&mut self) {
+            for _ in 0..self.inline_budget.delayed_len() {
+                let Some(key) = self.inline_budget.pop_delayed() else {
+                    break;
+                };
+                if let Poll::Ready(res) = catch_submit(|| self.push_now(key.clone())) {
+                    self.cancelled.push(Entry::new(key, res));
+                }
+            }
+        }
+
+        /// [Submit](Self::submit_delayed) the delayed ops, and report the
+        /// completed ones now.
+        fn dispatch_delayed(&mut self) {
+            if self.inline_budget.has_delayed() {
+                self.submit_delayed();
+                self.poll_completed();
+            }
         }
 
         fn poll_completed(&mut self) -> bool {
@@ -450,7 +519,9 @@ mod polling_impl {
         pub fn poll(&mut self, mut timeout: Option<Duration>) -> io::Result<()> {
             instrument!(compio_log::Level::TRACE, "poll", ?timeout);
             let timeout_is_some = timeout.is_some();
-            let has_completed = !self.cancelled.is_empty() || self.pool.has_completed();
+            self.inline_budget.reset();
+            let has_delayed = self.inline_budget.has_delayed();
+            let has_completed = self.has_completed();
             let need_wait = !self.state.notify.reset();
             if !need_wait || has_completed {
                 timeout = Some(Duration::ZERO);
@@ -461,7 +532,9 @@ mod polling_impl {
             self.state.poller().wait(&mut self.events, timeout)?;
             self.state.notify.set_awake();
             if self.events.is_empty() {
-                if self.poll_completed() {
+                let completed = self.poll_completed();
+                self.dispatch_delayed();
+                if completed || has_delayed {
                     return Ok(());
                 }
                 if timeout_is_some {
@@ -471,6 +544,7 @@ mod polling_impl {
                 self.poll_completed();
             }
             let res = self.state.poll_events(&self.events);
+            self.dispatch_delayed();
             // Clear the notification state to avoid empty loops.
             self.state.notify.set_awake();
             res

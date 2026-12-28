@@ -269,12 +269,20 @@ impl Proactor {
         #[cfg(kqueue)]
         let mut op = op;
         #[cfg(kqueue)]
+        if self.driver.should_delay() {
+            return self.push_later(Key::new(op, extra, driver_type));
+        }
+        #[cfg(kqueue)]
         let decision = match op.pre_submit_unpinned() {
             Some(Ok(Decision::Completed(res))) => {
+                self.driver.completed_inline();
                 return PushEntry::Ready(BufResult(Ok(res), op));
             }
             Some(Ok(decision)) => Some(decision),
-            Some(Err(err)) => return PushEntry::Ready(BufResult(Err(err), op)),
+            Some(Err(err)) => {
+                self.driver.completed_inline();
+                return PushEntry::Ready(BufResult(Err(err), op));
+            }
             None => None,
         };
         let key = Key::new(op, extra, driver_type);
@@ -286,6 +294,30 @@ impl Proactor {
         #[cfg(not(kqueue))]
         let res = self.driver.push(key.clone().erase());
         match res {
+            Poll::Pending => PushEntry::Pending(key),
+            Poll::Ready(res) => {
+                key.borrow().set_result(res);
+                PushEntry::Ready(key.take_result())
+            }
+        }
+    }
+
+    /// Push an operation when too many of them have completed immediately. It
+    /// is performed by the next [`poll`](Proactor::poll) if possible.
+    #[cfg(kqueue)]
+    #[cold]
+    fn push_later<T: sys::OpCode + 'static>(
+        &mut self,
+        key: Key<T>,
+    ) -> PushEntry<Key<T>, BufResult<usize, T>> {
+        let erased = key.clone().erase();
+        if self.driver.try_delay(&erased) {
+            return PushEntry::Pending(key);
+        }
+        // It should not overtake the delayed ones, such as a shutdown after a
+        // send.
+        self.driver.submit_delayed();
+        match self.driver.push(erased) {
             Poll::Pending => PushEntry::Pending(key),
             Poll::Ready(res) => {
                 key.borrow().set_result(res);
