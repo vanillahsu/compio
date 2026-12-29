@@ -427,7 +427,8 @@ unsafe impl OpCode for Pipe {
     type Control = ();
 
     fn pre_submit(&mut self, _: &mut Self::Control) -> io::Result<Decision> {
-        Ok(Decision::Blocking)
+        // It never blocks.
+        self.call().map(Decision::Completed)
     }
 
     fn operate(&mut self, _: &mut Self::Control) -> Poll<io::Result<usize>> {

@@ -8,7 +8,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use compio_fs::pipe::OpenOptions;
+use compio_driver::ProactorBuilder;
+use compio_fs::pipe::{OpenOptions, anonymous};
 use compio_io::{AsyncReadExt, AsyncWriteExt};
 use compio_runtime::{
     Runtime,
@@ -116,4 +117,21 @@ fn cancelled_open() {
         .unwrap();
     writer.join().unwrap();
     assert_eq!(data, b"test");
+}
+
+/// It doesn't need the thread pool.
+#[test]
+fn anonymous_without_threads() {
+    let mut proactor = ProactorBuilder::new();
+    proactor.thread_pool_limit(0);
+    let runtime = Runtime::builder().with_proactor(proactor).build().unwrap();
+    if !runtime.driver_type().is_polling() {
+        return;
+    }
+    runtime.block_on(async {
+        let (mut rx, mut tx) = anonymous().await.unwrap();
+        tx.write_all("test").await.unwrap();
+        let (_, data) = rx.read_exact(Vec::with_capacity(4)).await.unwrap();
+        assert_eq!(data, b"test");
+    });
 }
