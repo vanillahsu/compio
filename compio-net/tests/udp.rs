@@ -301,3 +301,66 @@ async fn send_msg_with_empty_control() {
         assert_eq!(buffer, msg.as_bytes());
     }
 }
+
+/// Without an address, it returns an error instead of panicking.
+#[cfg(unix)]
+#[compio_macros::test]
+async fn recv_from_empty_buffer() {
+    use std::time::Duration;
+
+    use compio_runtime::time::timeout;
+
+    const SHORT: Duration = Duration::from_millis(50);
+
+    let rx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let tx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let empty = Vec::<u8>::new;
+
+    // Nothing is received. Some platforms wait in this case.
+    if let Ok(res) = timeout(SHORT, rx.recv_from(empty())).await {
+        res.0.unwrap_err();
+    }
+    if let Ok(res) = timeout(SHORT, rx.recv_from_vectored([empty()])).await {
+        res.0.unwrap_err();
+    }
+    if let Ok(res) = timeout(SHORT, rx.recv_msg(empty(), AncillaryBuf::<64>::new())).await {
+        res.0.unwrap_err();
+    }
+    if let Ok(res) = timeout(
+        SHORT,
+        rx.recv_msg_vectored([empty()], AncillaryBuf::<64>::new()),
+    )
+    .await
+    {
+        res.0.unwrap_err();
+    }
+
+    // The buffer is too small for the datagram, but the address is known.
+    let rx_addr = rx.local_addr().unwrap();
+    let tx_addr = tx.local_addr().unwrap();
+    tx.send_to("test", rx_addr).await.unwrap();
+    let res = timeout(Duration::from_secs(5), async {
+        loop {
+            match rx.recv_from(empty()).await.0 {
+                Ok(res) => break res,
+                // It hasn't arrived yet.
+                Err(_) => compio_runtime::time::sleep(Duration::from_millis(1)).await,
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(res, (0, tx_addr));
+
+    // The error depends on whether the socket is connected.
+    socket2::SockRef::from(&rx)
+        .shutdown(std::net::Shutdown::Read)
+        .ok();
+    let buffer = || Vec::<u8>::with_capacity(16);
+    if let Ok(res) = timeout(SHORT, rx.recv_from(buffer())).await {
+        res.0.unwrap_err();
+    }
+    if let Ok(res) = timeout(SHORT, rx.recv_msg(buffer(), AncillaryBuf::<64>::new())).await {
+        res.0.unwrap_err();
+    }
+}

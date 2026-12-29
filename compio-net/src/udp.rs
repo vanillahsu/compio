@@ -16,6 +16,15 @@ use socket2::{Protocol, SockAddr, Socket as Socket2, Type};
 
 use crate::{MSG_NOSIGNAL, Socket, SocketWithState, ToSocketAddrsAsync};
 
+/// The source address of a datagram.
+///
+/// Some platforms return 0 bytes without an address instead of waiting if the
+/// buffer is empty, or if the socket is shut down.
+fn datagram_addr(addr: Option<SockAddr>) -> io::Result<SocketAddr> {
+    addr.and_then(|addr| addr.as_socket())
+        .ok_or_else(|| io::Error::other("no datagram is received"))
+}
+
 /// A UDP socket.
 ///
 /// UDP is "connectionless", unlike TCP. Meaning, regardless of what address
@@ -249,16 +258,9 @@ impl UdpSocket {
     /// Receives a single datagram message on the socket. On success, returns
     /// the number of bytes received and the origin.
     pub async fn recv_from<T: IoBufMut>(&self, buffer: T) -> BufResult<(usize, SocketAddr), T> {
-        self.inner
-            .recv_from(buffer, RecvFlags::empty())
-            .await
-            .map_res(|(n, addr)| {
-                let addr = addr
-                    .expect("should have addr")
-                    .as_socket()
-                    .expect("should be SocketAddr");
-                (n, addr)
-            })
+        let BufResult(res, buffer) = self.inner.recv_from(buffer, RecvFlags::empty()).await;
+        let res = res.and_then(|(n, addr)| Ok((n, datagram_addr(addr)?)));
+        BufResult(res, buffer)
     }
 
     /// Receives a single datagram message on the socket. On success, returns
@@ -267,16 +269,12 @@ impl UdpSocket {
         &self,
         buffer: T,
     ) -> BufResult<(usize, SocketAddr), T> {
-        self.inner
+        let BufResult(res, buffer) = self
+            .inner
             .recv_from_vectored(buffer, RecvFlags::empty())
-            .await
-            .map_res(|(n, addr)| {
-                let addr = addr
-                    .expect("should have addr")
-                    .as_socket()
-                    .expect("should be SocketAddr");
-                (n, addr)
-            })
+            .await;
+        let res = res.and_then(|(n, addr)| Ok((n, datagram_addr(addr)?)));
+        BufResult(res, buffer)
     }
 
     /// Read some bytes from this source and the runtime's buffer pool and
@@ -296,12 +294,11 @@ impl UdpSocket {
             .await?;
         let ret = match res {
             Some((buffer, addr)) => {
-                let addr = addr.and_then(|addr| addr.as_socket());
-                if addr.is_none() && buffer.is_empty() {
+                if addr.as_ref().and_then(|addr| addr.as_socket()).is_none() && buffer.is_empty() {
                     // It isn't a datagram, the socket is shut down.
                     return Ok(None);
                 }
-                let addr = addr.expect("should be SocketAddr");
+                let addr = datagram_addr(addr)?;
                 Some((buffer, addr))
             }
             None => None,
@@ -323,16 +320,12 @@ impl UdpSocket {
         buffer: T,
         control: C,
     ) -> BufResult<(usize, usize, SocketAddr, ReturnFlags), (T, C)> {
-        self.inner
+        let BufResult(res, buffer) = self
+            .inner
             .recv_msg(buffer, control, RecvFlags::empty())
-            .await
-            .map_res(|(n, m, addr, flags)| {
-                let addr = addr
-                    .expect("should have addr")
-                    .as_socket()
-                    .expect("should be SocketAddr");
-                (n, m, addr, flags)
-            })
+            .await;
+        let res = res.and_then(|(n, m, addr, flags)| Ok((n, m, datagram_addr(addr)?, flags)));
+        BufResult(res, buffer)
     }
 
     /// Receives a single datagram message and ancillary data on the socket. On
@@ -343,16 +336,12 @@ impl UdpSocket {
         buffer: T,
         control: C,
     ) -> BufResult<(usize, usize, SocketAddr, ReturnFlags), (T, C)> {
-        self.inner
+        let BufResult(res, buffer) = self
+            .inner
             .recv_msg_vectored(buffer, control, RecvFlags::empty())
-            .await
-            .map_res(|(n, m, addr, flags)| {
-                let addr = addr
-                    .expect("should have addr")
-                    .as_socket()
-                    .expect("should be SocketAddr");
-                (n, m, addr, flags)
-            })
+            .await;
+        let res = res.and_then(|(n, m, addr, flags)| Ok((n, m, datagram_addr(addr)?, flags)));
+        BufResult(res, buffer)
     }
 
     /// Receives a single datagram message on the socket from the runtime's
@@ -374,12 +363,11 @@ impl UdpSocket {
             .await?;
         let ret = match res {
             Some((buffer, control, addr, flags)) => {
-                let addr = addr.and_then(|addr| addr.as_socket());
-                if addr.is_none() && buffer.is_empty() {
+                if addr.as_ref().and_then(|addr| addr.as_socket()).is_none() && buffer.is_empty() {
                     // It isn't a datagram, the socket is shut down.
                     return Ok(None);
                 }
-                let addr = addr.expect("should be SocketAddr");
+                let addr = datagram_addr(addr)?;
                 Some((buffer, control, addr, flags))
             }
             None => None,
