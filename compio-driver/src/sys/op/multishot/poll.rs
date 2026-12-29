@@ -1,4 +1,4 @@
-use crate::{Decision, OpType, PollOpCode as OpCode, sys::op::*};
+use crate::{AsSocketState, Decision, OpType, PollOpCode as OpCode, sys::op::*};
 
 /// Accept multiple connections.
 pub struct AcceptMulti<S> {
@@ -22,7 +22,7 @@ impl<S> IntoInner for AcceptMulti<S> {
     }
 }
 
-unsafe impl<S: AsFd> OpCode for AcceptMulti<S> {
+unsafe impl<S: AsSocketState> OpCode for AcceptMulti<S> {
     type Control = <Accept<S> as OpCode>::Control;
 
     unsafe fn init(&mut self, ctrl: &mut Self::Control) {
@@ -39,5 +39,19 @@ unsafe impl<S: AsFd> OpCode for AcceptMulti<S> {
 
     fn operate(&mut self, control: &mut Self::Control) -> Poll<io::Result<usize>> {
         self.op.operate(control)
+    }
+
+    #[cfg(kqueue)]
+    fn operate_event(
+        &mut self,
+        control: &mut Self::Control,
+        error: Option<i32>,
+    ) -> Poll<io::Result<usize>> {
+        self.op.operate_event(control, error)
+    }
+
+    #[cfg(kqueue)]
+    fn sock_nonempty(&mut self, len: usize, readable: usize) -> Option<bool> {
+        self.op.sock_nonempty(len, readable)
     }
 }

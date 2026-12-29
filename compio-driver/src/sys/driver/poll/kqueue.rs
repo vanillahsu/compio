@@ -287,6 +287,8 @@ pub(crate) struct Driver {
     events: Vec<libc::kevent>,
     /// The index of the first event in `events` that is not dispatched.
     next_event: usize,
+    /// Whether the events being dispatched were reported by an earlier poll.
+    leftover: bool,
     /// Whether the kernel may have more events, although nothing tells it. The
     /// caller of [`Driver::flush`] may have consumed the readiness of the fd
     /// before a poll which didn't ask the kernel for events.
@@ -349,6 +351,7 @@ impl Driver {
             changes: Vec::with_capacity(cap),
             events: Vec::with_capacity(cap),
             next_event: 0,
+            leftover: false,
             recheck: false,
             inline_ops: 0,
             slots: Vec::new(),
@@ -861,7 +864,14 @@ impl Driver {
         if !op.extra_mut().as_poll_mut().handle_event(fd) {
             return;
         }
-        let res = op.carrier.operate();
+        let error = match ev {
+            Some(ev) if ev.flags & libc::EV_EOF != 0 && ev.fflags != 0 => Some(ev.fflags as i32),
+            // An error may come while the events before this one are handled,
+            // or after an earlier poll.
+            Some(_) if self.next_event == 1 && !self.leftover => Some(0),
+            _ => None,
+        };
+        let res = op.carrier.operate_event(error);
         match res {
             // Submit all fds back to the front of the queue.
             Poll::Pending => {
@@ -1004,7 +1014,8 @@ impl Driver {
     pub fn poll(&mut self, mut timeout: Option<Duration>) -> io::Result<()> {
         self.inline_ops = 0;
         self.inline_budget.reset();
-        if self.has_events() {
+        self.leftover = self.has_events();
+        if self.leftover {
             self.recheck = true;
             self.poll_completed();
             self.dispatch_events();

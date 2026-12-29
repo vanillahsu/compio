@@ -29,7 +29,20 @@ where
 }
 
 impl<S: AsFd> Accept<S> {
+    /// Accept a client. The ones which are gone already are skipped, because
+    /// they don't matter to the listener, and the next one may be waiting.
     pub(crate) fn call(&mut self) -> io::Result<usize> {
+        // In case that a platform always returns the error.
+        for _ in 0..1024 {
+            match self.call_once() {
+                Err(e) if e.raw_os_error() == Some(libc::ECONNABORTED) => {}
+                res => return res,
+            }
+        }
+        self.call_once()
+    }
+
+    fn call_once(&mut self) -> io::Result<usize> {
         let (owned, addr) = acceptfrom_with(self.fd.as_fd(), SOCKET_FLAG)?;
         let fd = owned.as_raw_fd();
         let socket: Socket2 = owned.into();

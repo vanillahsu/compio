@@ -35,6 +35,9 @@ struct Socket {
     inner: OwnedFd,
     drained: Cell<bool>,
     full: Cell<bool>,
+    /// A listener which had no more clients after the last accept.
+    #[cfg(target_os = "freebsd")]
+    accepted_all: Cell<bool>,
     id: u64,
 }
 
@@ -48,6 +51,8 @@ impl Socket {
             inner: inner.into(),
             drained: Cell::new(drained),
             full: Cell::new(false),
+            #[cfg(target_os = "freebsd")]
+            accepted_all: Cell::new(false),
             id,
         })
     }
@@ -72,6 +77,11 @@ impl AsSocketState for Socket {
         if let Ok(nonempty) = extra.sock_nonempty() {
             self.drained.set(!nonempty);
         }
+    }
+
+    #[cfg(target_os = "freebsd")]
+    fn accept_poll_first(&self) -> bool {
+        self.accepted_all.get()
     }
 
     fn send_poll_first(&self) -> bool {
@@ -1376,4 +1386,73 @@ fn resubmitted_among_ready_fds() {
     for id in [false, true] {
         check(id, |fd| PollOnce::new(fd.clone(), Interest::Readable));
     }
+}
+
+/// The error of a listener which is shut down is returned only once. It should
+/// not be lost if the event is not dispatched before the next accept.
+#[cfg(target_os = "freebsd")]
+#[test]
+fn undispatched_shutdown() {
+    use compio_driver::op::Accept;
+
+    const COUNT: usize = 60;
+
+    let mut undispatched = 0;
+    // The kernel decides the order of the events.
+    for pos in (0..=COUNT).step_by(6) {
+        for cancel in [false, true] {
+            let mut driver = Proactor::new().unwrap();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let raw = listener.as_raw_fd();
+            let fd = Socket::new(listener, false);
+            fd.accepted_all.set(true);
+
+            let mut first = None;
+            let mut others = vec![];
+            for i in 0..=COUNT {
+                if i == pos {
+                    first = Some(submit(&mut driver, Accept::new(fd.clone())));
+                } else {
+                    let (a, b) = UnixStream::pair().unwrap();
+                    let a = SharedFd::new(OwnedFd::from(a));
+                    others.push((b, submit(&mut driver, PollOnce::new(a, Interest::Writable))));
+                }
+            }
+            unsafe { libc::shutdown(raw, libc::SHUT_RDWR) };
+            driver.poll(Some(TIMEOUT)).unwrap();
+
+            let first = match driver.pop(first.unwrap()) {
+                PushEntry::Ready(BufResult(res, _)) => {
+                    assert_eq!(res.unwrap_err().raw_os_error(), Some(libc::ECONNABORTED));
+                    continue;
+                }
+                PushEntry::Pending(key) => key,
+            };
+            undispatched += 1;
+            // One of the waiters gets the error.
+            let mut keys = vec![];
+            if cancel {
+                assert!(driver.cancel(first).is_none());
+            } else {
+                keys.push(first);
+            }
+            keys.push(submit(&mut driver, Accept::new(fd.clone())));
+            let deadline = Instant::now() + TIMEOUT;
+            'outer: loop {
+                assert!(Instant::now() < deadline, "the error is lost");
+                driver.poll(Some(Duration::from_millis(10))).ok();
+                for key in std::mem::take(&mut keys) {
+                    match driver.pop(key) {
+                        PushEntry::Ready(BufResult(res, _)) => {
+                            assert_eq!(res.unwrap_err().raw_os_error(), Some(libc::ECONNABORTED));
+                            break 'outer;
+                        }
+                        PushEntry::Pending(key) => keys.push(key),
+                    }
+                }
+            }
+        }
+    }
+    assert!(undispatched > 0);
 }

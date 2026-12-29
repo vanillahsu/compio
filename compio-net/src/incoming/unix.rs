@@ -32,7 +32,10 @@ impl Stream for Incoming<'_> {
         loop {
             if let Some(op) = &mut this.op {
                 let res = ready!(op.poll_next_unpin(cx));
-                if let Some(BufResult(res, _)) = res {
+                if let Some(BufResult(res, extra)) = res {
+                    if res.is_ok() {
+                        extra.update_socket_state(&*this.listener.socket);
+                    }
                     let socket = if op.is_terminated() && res.is_ok() {
                         let Some(op) = this.op.take() else {
                             // SAFETY: op is guaranteed to be Some at this

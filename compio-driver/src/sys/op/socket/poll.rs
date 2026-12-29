@@ -77,11 +77,41 @@ unsafe impl OpCode for CloseSocket {
     }
 }
 
-unsafe impl<S: AsFd> OpCode for Accept<S> {
+/// Whether a listener returns `ECONNABORTED` once after it is shut down. It is
+/// also the error for a client which is gone.
+const ABORTED_BY_SHUTDOWN: bool = cfg!(all(kqueue, not(apple)));
+
+impl<S: AsFd> Accept<S> {
+    /// Take the error of the listener. It would be taken for a client which is
+    /// gone if a call returned it. That still happens if another thread shuts
+    /// down the listener between them, because the kernel doesn't tell more.
+    fn check_listener(&self) -> io::Result<()> {
+        // Asking for it may be not permitted, which doesn't matter.
+        if ABORTED_BY_SHUTDOWN && let Ok(Err(e)) = socket_error(&self.fd) {
+            return Err(e.into());
+        }
+        Ok(())
+    }
+
+    fn poll_call(&mut self) -> Poll<io::Result<usize>> {
+        poll_io(|| self.call())
+    }
+}
+
+unsafe impl<S: AsSocketState> OpCode for Accept<S> {
     type Control = ();
 
     fn pre_submit(&mut self, _: &mut Self::Control) -> io::Result<Decision> {
-        decide(self.fd.as_fd().as_raw_fd(), Readable, || self.call())
+        // There was no other client after the last one, so the call would
+        // probably fail. The event reports a new client as well as a shutdown.
+        if cfg!(kqueue) && self.fd.accept_poll_first() {
+            return Ok(Decision::wait_readable(self.fd.as_fd().as_raw_fd()));
+        }
+        self.check_listener()?;
+        Ok(match self.poll_call() {
+            Poll::Ready(res) => Decision::Completed(res?),
+            Poll::Pending => Decision::wait_readable(self.fd.as_fd().as_raw_fd()),
+        })
     }
 
     fn op_type(&mut self, _: &mut Self::Control) -> Option<OpType> {
@@ -89,7 +119,36 @@ unsafe impl<S: AsFd> OpCode for Accept<S> {
     }
 
     fn operate(&mut self, _: &mut Self::Control) -> Poll<io::Result<usize>> {
-        poll_io(|| self.call())
+        self.check_listener()?;
+        self.poll_call()
+    }
+
+    #[cfg(kqueue)]
+    fn operate_event(
+        &mut self,
+        _: &mut Self::Control,
+        error: Option<i32>,
+    ) -> Poll<io::Result<usize>> {
+        if !ABORTED_BY_SHUTDOWN {
+            return self.poll_call();
+        }
+        match error {
+            Some(0) => {}
+            // Don't leave the error to the next accept.
+            Some(e) => {
+                self.check_listener()?;
+                return Poll::Ready(Err(io::Error::from_raw_os_error(e)));
+            }
+            None => self.check_listener()?,
+        }
+        self.poll_call()
+    }
+
+    #[cfg(kqueue)]
+    fn sock_nonempty(&mut self, _: usize, readable: usize) -> Option<bool> {
+        // It is the number of clients, including the accepted one. The next
+        // accept is still correct if it is outdated.
+        Some(readable > 1)
     }
 }
 

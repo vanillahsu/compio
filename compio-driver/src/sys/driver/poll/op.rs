@@ -105,10 +105,23 @@ pub unsafe trait OpCode {
     /// [`Poll::Ready`].
     fn operate(&mut self, _: &mut Self::Control) -> Poll<io::Result<usize>>;
 
-    /// Whether there is more data to read from the socket after
-    /// [`OpCode::operate`] returns `len`, or [`None`] if it is unknown.
-    /// `readable` is the count of bytes reported by the event, which is a
-    /// snapshot before the operation.
+    /// Perform the operation after the driver has received an event. `error` is
+    /// the error of the socket reported by it, or 0 if there is none. It is
+    /// [`None`] if the event may be outdated.
+    #[cfg(kqueue)]
+    fn operate_event(
+        &mut self,
+        control: &mut Self::Control,
+        error: Option<i32>,
+    ) -> Poll<io::Result<usize>> {
+        let _ = error;
+        self.operate(control)
+    }
+
+    /// Whether there is more data to read from the socket, or more clients to
+    /// accept, after [`OpCode::operate`] returns `len`, or [`None`] if it is
+    /// unknown. `readable` is the count of bytes or clients reported by the
+    /// event, which is a snapshot before the operation.
     #[cfg(kqueue)]
     fn sock_nonempty(&mut self, len: usize, readable: usize) -> Option<bool> {
         let _ = (len, readable);
@@ -135,6 +148,8 @@ pub(crate) trait Carry {
     fn pre_submit(&mut self) -> io::Result<Decision>;
     fn op_type(&mut self) -> Option<OpType>;
     fn operate(&mut self) -> Poll<io::Result<usize>>;
+    #[cfg(kqueue)]
+    fn operate_event(&mut self, error: Option<i32>) -> Poll<io::Result<usize>>;
     #[cfg(kqueue)]
     fn sock_nonempty(&mut self, len: usize, readable: usize) -> Option<bool>;
     unsafe fn set_result(&mut self, _: &io::Result<usize>, _: &crate::Extra);
@@ -166,6 +181,12 @@ impl<T: crate::OpCode> Carry for Carrier<T> {
     fn operate(&mut self) -> Poll<io::Result<usize>> {
         let (op, control) = self.as_poll();
         op.operate(control)
+    }
+
+    #[cfg(kqueue)]
+    fn operate_event(&mut self, error: Option<i32>) -> Poll<io::Result<usize>> {
+        let (op, control) = self.as_poll();
+        op.operate_event(control, error)
     }
 
     #[cfg(kqueue)]

@@ -199,7 +199,8 @@ impl Extra {
         set fn personality(&mut self, personality: u16) = |extra| extra.set_personality(personality);
     }
 
-    /// Checks whether the underlying socket has more data to be read.
+    /// Checks whether the underlying socket has more data to be read, or more
+    /// clients to be accepted.
     ///
     /// # Behaviour
     ///
@@ -207,8 +208,9 @@ impl Extra {
     /// `IORING_CQE_F_SOCK_NONEMPTY` flag was set by the kernel for the CQE. On
     /// `polling` drivers with kqueue, the socket is empty if the data received
     /// doesn't fill the buffer. It is only available for `Recv` and
-    /// `RecvManaged` without flags, if the operation has waited for an event.
-    /// Otherwise it returns the [`Unsupported`] error.
+    /// `RecvManaged` without flags, `Accept` and `AcceptMulti`, if the
+    /// operation has waited for an event. Otherwise it returns the
+    /// [`Unsupported`] error.
     ///
     /// [`Unsupported`]: io::ErrorKind::Unsupported
     pub fn sock_nonempty(&self) -> io::Result<bool> {
