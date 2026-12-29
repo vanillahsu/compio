@@ -14,23 +14,54 @@ mod error;
 mod task;
 
 use std::{
+    cell::Cell,
     collections::HashSet,
+    future::poll_fn,
     io,
     num::NonZeroUsize,
     panic::{AssertUnwindSafe, catch_unwind},
+    pin::pin,
+    rc::Rc,
     sync::mpsc,
+    task::Poll,
     thread::{self, available_parallelism},
 };
 
 use compio_driver::{AsyncifyPool, Callback, Oneshot, ProactorBuilder};
 pub use compio_driver::{JoinError, SpawnHandle};
 use compio_runtime::{ResumeUnwind, Runtime, SpawnMeta};
-use flume::{Sender, unbounded};
+use flume::{Receiver, RecvError, Sender, r#async::RecvFut, unbounded};
 
 pub use crate::error::DispatchError;
 use crate::task::Spawning;
 
 /// The dispatcher. It manages the threads and dispatches the tasks.
+///
+/// # Scheduling
+///
+/// The workers share one queue. A worker which is ready for more tasks takes
+/// its share of the queue, i.e. the length divided by the number of workers,
+/// and lets the runtime run ready tasks for one tick before it takes others. A
+/// task never moves to another worker after it is taken.
+///
+/// That divides a burst among the workers, and a worker which is blocked by a
+/// task doesn't keep the rest of the queue. It has a cost if all workers
+/// already have many ready tasks: a burst of very short tasks takes longer
+/// than if the first worker took all of them, because each worker has to run
+/// its other tasks first.
+///
+/// A task should not block its worker. If it does, the tasks which the worker
+/// has already taken wait for it. If the worker was waiting for tasks when it
+/// was blocked, it may also delay one task in the queue until more tasks are
+/// dispatched or it is ready again, even if another worker is idle.
+///
+/// In particular, a task should not wait for another dispatched task in a
+/// nested [`Runtime::block_on`]. If all workers do that, nobody runs the tasks
+/// which are dispatched later. If a nested one panics, the tasks of the worker
+/// and the ones in the queue may be cancelled.
+///
+/// If [`DispatcherBuilder::concurrent`] is `false`, a worker takes only one
+/// task, and finishes it before it takes the next one.
 #[derive(Debug)]
 pub struct Dispatcher {
     sender: Sender<Spawning>,
@@ -104,12 +135,11 @@ impl Dispatcher {
                 started.send(Ok(())).ok();
                 runtime.block_on_at(
                     async move {
-                        while let Ok(spawning) = receiver.recv_async().await {
-                            let task = spawning.spawn();
-                            if concurrent {
-                                task.detach()
-                            } else {
-                                task.await.ok();
+                        if concurrent {
+                            run_concurrently(receiver, nthreads, meta).await;
+                        } else {
+                            while let Ok(spawning) = recv(&receiver).await {
+                                spawning.spawn().await.ok();
                             }
                         }
                     },
@@ -206,6 +236,16 @@ impl Dispatcher {
     }
 
     /// Stop the dispatcher and wait for all worker runtimes to shut down.
+    ///
+    /// This does not wait for the dispatched tasks: the ones which are not
+    /// finished are cancelled, and their [`SpawnHandle`]s return
+    /// [`JoinError::Cancelled`]. Await the handles first if the tasks should
+    /// finish. But if [`DispatcherBuilder::concurrent`] is `false`, this waits
+    /// for all of them, including the ones in the queue. It always waits for a
+    /// task which blocks its worker.
+    ///
+    /// The tasks of [`dispatch_blocking`](Self::dispatch_blocking) are neither
+    /// awaited nor cancelled.
     ///
     /// This does not wait for thread-local destructors, which may themselves
     /// need the calling runtime to make progress.
@@ -320,4 +360,130 @@ fn ignore_panic(f: impl FnOnce()) {
         // Dropping a discarded result or panic payload can itself panic.
         std::mem::forget(panic);
     }
+}
+
+/// Take the tasks from the queue, and run them concurrently.
+async fn run_concurrently(receiver: Receiver<Spawning>, nthreads: usize, meta: SpawnMeta) {
+    let receiver = Rc::new(receiver);
+    // The number of times that this future has continued after `run_tasks`.
+    let turn = Rc::new(Cell::new(0usize));
+    while let Ok(spawning) = recv(&receiver).await {
+        spawn_share(spawning, &receiver, nthreads);
+        // `join` cancels the tasks, so don't run more of them then.
+        if receiver.is_disconnected() {
+            continue;
+        }
+        if !receiver.is_empty() {
+            // A nested `block_on` in a task doesn't poll this future, but it
+            // may wait for a task in the queue. All workers may be in one, so
+            // take the tasks in a spawned task until this future continues.
+            let queue = NestedQueue {
+                receiver: receiver.clone(),
+                turn: turn.clone(),
+                current: turn.get(),
+                finished: Cell::new(false),
+            };
+            compio_runtime::spawn_at(
+                async move {
+                    while queue.is_current()
+                        && let Ok(spawning) = queue.receiver.try_recv()
+                    {
+                        spawn_share(spawning, &queue.receiver, nthreads);
+                        run_tasks().await;
+                    }
+                    queue.finished.set(true);
+                },
+                meta.named("dispatcher::queue"),
+            )
+            .detach();
+        }
+        // Run the ready tasks before waiting for others, so that a new task is
+        // not sent to this worker while one of them blocks it.
+        run_tasks().await;
+        turn.set(turn.get().wrapping_add(1));
+    }
+}
+
+/// The queue while [`run_concurrently`] is not polled.
+struct NestedQueue {
+    receiver: Rc<Receiver<Spawning>>,
+    turn: Rc<Cell<usize>>,
+    current: usize,
+    finished: Cell<bool>,
+}
+
+impl NestedQueue {
+    /// Whether [`run_concurrently`] has not continued.
+    fn is_current(&self) -> bool {
+        self.turn.get() == self.current
+    }
+}
+
+impl Drop for NestedQueue {
+    fn drop(&mut self) {
+        // If a nested `block_on` panics, it cancels all tasks of the runtime,
+        // including the one with this queue. An outer `block_on` may still wait
+        // for a task in the queue, and nobody would take it, so cancel the
+        // queue as well.
+        if !self.finished.get() && self.is_current() {
+            for _ in 0..self.receiver.len() {
+                drop(self.receiver.try_recv());
+            }
+        }
+    }
+}
+
+/// Spawn the received task, and the rest of this worker's share of the queue.
+///
+/// The other workers may need some time to wake up, so leave their shares.
+fn spawn_share(first: Spawning, receiver: &Receiver<Spawning>, nthreads: usize) {
+    first.spawn().detach();
+    for _ in 0..receiver.len() / nthreads {
+        let Ok(spawning) = receiver.try_recv() else {
+            break;
+        };
+        spawning.spawn().detach();
+    }
+}
+
+/// Receive a task.
+///
+/// After a wakeup without a task, [`RecvFut`] registers itself again each time
+/// it is polled. Then the senders wake this worker many times instead of the
+/// idle ones, so replace it to be registered only once.
+async fn recv(receiver: &Receiver<Spawning>) -> Result<Spawning, RecvError> {
+    let mut future = pin!(None::<RecvFut<'_, Spawning>>);
+    poll_fn(|cx| {
+        // If the old one is dropped after a wakeup while there is a task, it
+        // wakes another worker. Try to take the task first.
+        if let Some(old) = future.as_mut().as_pin_mut()
+            && let Poll::Ready(res) = old.poll(cx)
+        {
+            return Poll::Ready(res);
+        }
+        future.set(Some(receiver.recv_async()));
+        future
+            .as_mut()
+            .as_pin_mut()
+            .expect("it is just set")
+            .poll(cx)
+    })
+    .await
+}
+
+/// Let the runtime run ready tasks for one tick before the caller goes on.
+///
+/// Unlike [`yield_now`](compio_runtime::future::yield_now), it doesn't need the
+/// driver to be polled.
+async fn run_tasks() {
+    let mut yielded = false;
+    poll_fn(|cx| {
+        if yielded {
+            return Poll::Ready(());
+        }
+        yielded = true;
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    })
+    .await
 }

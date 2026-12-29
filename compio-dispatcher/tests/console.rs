@@ -7,7 +7,8 @@
 use std::{
     fmt::Debug,
     num::NonZeroUsize,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, mpsc::channel},
+    time::Duration,
 };
 
 use compio_dispatcher::Dispatcher;
@@ -104,9 +105,9 @@ async fn dispatched_tasks_are_named_and_point_at_their_caller() {
     let recorder = Recorder::default();
     tracing::subscriber::set_global_default(recorder.clone()).unwrap();
 
-    let builder = Dispatcher::builder().worker_threads(NonZeroUsize::new(THREADS).unwrap());
+    let builder = || Dispatcher::builder().worker_threads(NonZeroUsize::new(THREADS).unwrap());
     let built = u64::from(line!()) + 1;
-    let dispatcher = builder.build().unwrap();
+    let dispatcher = builder().build().unwrap();
 
     let dispatched = u64::from(line!()) + 1;
     let handle = dispatcher.dispatch(|| std::future::ready(())).unwrap();
@@ -139,5 +140,40 @@ async fn dispatched_tasks_are_named_and_point_at_their_caller() {
             (file!(), built),
             "a worker points at the call that built the dispatcher, not into compio-dispatcher"
         );
+    }
+
+    // A worker takes only its share, so there are tasks left in the queue.
+    let built = u64::from(line!()) + 1;
+    let dispatcher = builder().build().unwrap();
+    let gates = (0..THREADS)
+        .map(|_| {
+            let (gate, wait) = channel::<()>();
+            let (tx, started) = channel();
+            drop(
+                dispatcher
+                    .dispatch(async move || {
+                        tx.send(()).unwrap();
+                        wait.recv().ok();
+                    })
+                    .unwrap(),
+            );
+            // Otherwise a worker could take more than one of these.
+            started.recv_timeout(Duration::from_secs(20)).unwrap();
+            gate
+        })
+        .collect::<Vec<_>>();
+    let handles = (0..50)
+        .map(|_| dispatcher.dispatch(async || ()).unwrap())
+        .collect::<Vec<_>>();
+    drop(gates);
+    for handle in handles {
+        handle.await.unwrap();
+    }
+    dispatcher.join().await.unwrap();
+
+    let queues = recorder.named("dispatcher::queue");
+    assert!(!queues.is_empty(), "{:?}", recorder.all());
+    for queue in &queues {
+        assert_eq!((queue.file.as_str(), queue.line), (file!(), built));
     }
 }
