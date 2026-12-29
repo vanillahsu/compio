@@ -313,7 +313,7 @@ impl HandleBufferRef for RecvMsgMultiResult {
     unsafe fn advance_to(&mut self, _: usize) {}
 
     fn is_empty(&self) -> bool {
-        false
+        self.data().is_empty()
     }
 }
 

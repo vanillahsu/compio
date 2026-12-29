@@ -2,7 +2,7 @@ use std::{net::Ipv6Addr, num::NonZeroU16};
 
 use compio_io::{
     AsyncReadManaged, AsyncReadMulti, AsyncWriteExt,
-    ancillary::{AncillaryBuf, AsyncReadAncillaryManaged, ReturnFlags},
+    ancillary::{AncillaryBuf, AsyncReadAncillaryManaged, AsyncReadAncillaryMulti, ReturnFlags},
 };
 use compio_net::{TcpListener, TcpStream, UdpSocket, UnixListener, UnixStream};
 use futures_util::{StreamExt, TryStreamExt};
@@ -356,6 +356,30 @@ async fn test_udp_many_empty_datagrams() {
         tx.send("x").await.unwrap();
         assert_eq!(&*stream.next().await.unwrap().unwrap(), b"x");
     }
+}
+
+/// The stream ends when EOF is reached.
+#[cfg_attr(windows, ignore)]
+#[compio_macros::test]
+async fn test_tcp_read_multi_with_ancillary() {
+    let listener = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    compio_runtime::spawn(async move {
+        let mut stream = listener.accept().await.unwrap().0;
+        stream.write_all(b"test").await.unwrap();
+    })
+    .detach();
+
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let results = stream
+        .read_multi_with_ancillary(64)
+        .take(5)
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].data(), b"test");
 }
 
 /// Some platforms return 0 bytes without an address in this case, others wait.

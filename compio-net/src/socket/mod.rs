@@ -569,11 +569,29 @@ impl Socket {
         Ok(Some((buf, control, addr, flags)))
     }
 
+    /// Receive from a stream until EOF.
     pub fn recv_msg_multi(
         &self,
         control_len: usize,
         flags: RecvFlags,
     ) -> impl Stream<Item = io::Result<RecvMsgMultiResult>> {
+        self.recv_msg_multi_impl(control_len, flags)
+    }
+
+    /// Receive datagrams, which may be empty.
+    pub fn recv_msg_datagram_multi(
+        &self,
+        control_len: usize,
+        flags: RecvFlags,
+    ) -> impl Stream<Item = io::Result<RecvMsgMultiResult>> {
+        self.recv_msg_multi_impl(control_len, flags).keep_empty()
+    }
+
+    fn recv_msg_multi_impl(
+        &self,
+        control_len: usize,
+        flags: RecvFlags,
+    ) -> SubmitMultiStream<impl SubmitMultiFactory<Buffer = RecvMsgMultiResult> + use<>> {
         let fd = self.to_shared_fd();
         let rt = Runtime::with_current(Runtime::submitter);
         SubmitMultiStream::new(move || {

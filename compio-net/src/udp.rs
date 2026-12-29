@@ -393,7 +393,8 @@ impl UdpSocket {
         &self,
         control_len: usize,
     ) -> impl Stream<Item = io::Result<RecvMsgMultiResult>> {
-        self.inner.recv_msg_multi(control_len, RecvFlags::empty())
+        self.inner
+            .recv_msg_datagram_multi(control_len, RecvFlags::empty())
     }
 
     /// Sends data on the socket to the given address. On success, returns the
