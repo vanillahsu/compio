@@ -396,3 +396,63 @@ async fn test_udp_shut_down() {
     let res = rx.recv_msg_managed(0, Vec::with_capacity(64)).await;
     assert!(res.unwrap().is_none());
 }
+
+/// More operations than buffers can wait for data.
+#[compio_macros::test]
+async fn test_more_receivers_than_buffers() {
+    let listener = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut clients = Vec::new();
+    let mut readers = Vec::new();
+    let mut multi_readers = Vec::new();
+    for i in 0..40u8 {
+        clients.push(TcpStream::connect(addr).await.unwrap());
+        let mut stream = listener.accept().await.unwrap().0;
+        if i % 2 == 0 {
+            readers.push(compio_runtime::spawn(async move {
+                let buffer = stream.read_managed(0).await.unwrap().unwrap();
+                buffer.to_vec()
+            }));
+        } else {
+            multi_readers.push(compio_runtime::spawn(async move {
+                let buffers = stream.read_multi(0).try_collect::<Vec<_>>().await.unwrap();
+                buffers.iter().flat_map(|b| b.to_vec()).collect::<Vec<_>>()
+            }));
+        }
+    }
+    // All of them are waiting.
+    compio_runtime::time::sleep(std::time::Duration::from_millis(20)).await;
+    let mut readers = readers.into_iter();
+    let mut multi_readers = multi_readers.into_iter();
+    for (i, mut client) in clients.into_iter().enumerate() {
+        client.write_all([i as u8; 3]).await.unwrap();
+        client.close().await.unwrap();
+        let reader = if i % 2 == 0 {
+            readers.next()
+        } else {
+            multi_readers.next()
+        };
+        assert_eq!(reader.unwrap().await.unwrap(), [i as u8; 3]);
+    }
+}
+
+#[cfg_attr(windows, ignore)]
+#[compio_macros::test]
+async fn test_more_udp_receivers_than_buffers() {
+    let mut tasks = Vec::new();
+    for _ in 0..12 {
+        let rx = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = rx.local_addr().unwrap();
+        let task = compio_runtime::spawn(async move {
+            let mut stream = std::pin::pin!(rx.recv_msg_multi(64));
+            stream.next().await.unwrap().unwrap().data().to_vec()
+        });
+        tasks.push((addr, task));
+    }
+    compio_runtime::time::sleep(std::time::Duration::from_millis(20)).await;
+    let tx = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+    for (addr, task) in tasks {
+        tx.send_to("test", addr).await.unwrap();
+        assert_eq!(task.await.unwrap(), b"test");
+    }
+}

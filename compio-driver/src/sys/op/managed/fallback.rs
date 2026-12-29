@@ -21,7 +21,7 @@ impl<S> ReadManagedAt<S> {
     /// Create [`ReadManagedAt`].
     pub fn new(fd: S, offset: u64, pool: &BufferPool, len: usize) -> io::Result<Self> {
         Ok(Self {
-            op: ReadAt::new(fd, offset, pool.pop()?.with_capacity(len)),
+            op: ReadAt::new(fd, offset, pool.pop_or_alloc()?.with_capacity(len)),
         })
     }
 }
@@ -43,7 +43,7 @@ impl<S> ReadManaged<S> {
     /// Create [`ReadManaged`].
     pub fn new(fd: S, pool: &BufferPool, len: usize) -> io::Result<Self> {
         Ok(Self {
-            op: Read::new(fd, pool.pop()?.with_capacity(len)),
+            op: Read::new(fd, pool.pop_or_alloc()?.with_capacity(len)),
         })
     }
 
@@ -75,7 +75,7 @@ impl<S> RecvManaged<S> {
     /// Create [`RecvManaged`].
     pub fn new(fd: S, pool: &BufferPool, len: usize, flags: RecvFlags) -> io::Result<Self> {
         Ok(Self {
-            op: Recv::new(fd, pool.pop()?.with_capacity(len), flags),
+            op: Recv::new(fd, pool.pop_or_alloc()?.with_capacity(len), flags),
         })
     }
 }
@@ -97,7 +97,7 @@ impl<S: AsFd> RecvFromManaged<S> {
     /// Create [`RecvFromManaged`].
     pub fn new(fd: S, pool: &BufferPool, len: usize, flags: RecvFlags) -> io::Result<Self> {
         Ok(Self {
-            op: RecvFrom::new(fd, pool.pop()?.with_capacity(len), flags),
+            op: RecvFrom::new(fd, pool.pop_or_alloc()?.with_capacity(len), flags),
         })
     }
 }
@@ -125,7 +125,7 @@ impl<C: IoBufMut, S: AsFd> RecvMsgManaged<C, S> {
         flags: RecvFlags,
     ) -> io::Result<Self> {
         Ok(Self {
-            op: RecvMsg::new(fd, [pool.pop()?.with_capacity(len)], control, flags),
+            op: RecvMsg::new(fd, [pool.pop_or_alloc()?.with_capacity(len)], control, flags),
         })
     }
 }
@@ -257,7 +257,7 @@ impl<S: AsFd> RecvMsgMulti<S> {
     /// Create [`RecvMsgMulti`].
     pub fn new(fd: S, pool: &BufferPool, control_len: usize, flags: RecvFlags) -> io::Result<Self> {
         Ok(Self {
-            op: RecvMsgManaged::new(fd, pool, 0, pool.pop()?.with_capacity(control_len), flags)?,
+            op: RecvMsgManaged::new(fd, pool, 0, pool.pop_or_alloc()?.with_capacity(control_len), flags)?,
             len: 0,
         })
     }

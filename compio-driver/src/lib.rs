@@ -983,6 +983,11 @@ impl ProactorBuilder {
 
     /// Number of buffers in the buffer pool.
     ///
+    /// With io_uring, the kernel takes a buffer when data arrives, and an
+    /// operation fails if there is none. With the other drivers, an operation
+    /// holds a buffer while it is waiting. If all of them are in use, more
+    /// buffers are allocated, and released after use.
+    ///
     /// `size` will be rounded up if it's not power of 2.
     ///
     /// Default to be `8`.

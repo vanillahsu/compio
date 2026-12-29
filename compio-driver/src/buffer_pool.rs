@@ -287,10 +287,21 @@ impl BufferPool {
         }))
     }
 
-    /// Allocate an empty buffer that doesn't belong to the pool.
+    /// Pop an available buffer, or allocate one that doesn't belong to the pool
+    /// if there is none.
     ///
-    /// The kernel doesn't select a buffer if an empty datagram is received.
-    #[cfg(io_uring)]
+    /// Without a buffer ring, an op holds its buffer while it waits for the
+    /// data. The number of waiting ops shouldn't be limited by the pool.
+    #[cfg(any(not(io_uring), fusion))]
+    #[doc(hidden)]
+    pub fn pop_or_alloc(&self) -> io::Result<BufferRef> {
+        match self.pop() {
+            Err(e) if e.kind() == io::ErrorKind::ResourceBusy => self.alloc_detached(),
+            res => res,
+        }
+    }
+
+    /// Allocate an empty buffer that doesn't belong to the pool.
     pub(crate) fn alloc_detached(&self) -> io::Result<BufferRef> {
         let shared = self.shared()?;
         let alloc = shared.alloc();

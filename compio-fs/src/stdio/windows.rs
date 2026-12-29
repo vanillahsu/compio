@@ -177,7 +177,7 @@ impl AsyncReadManaged for &Stdin {
         // Don't hold the runtime while waiting, or its tasks are never dropped.
         let buffer_pool = Runtime::with_current(|rt| rt.buffer_pool())?;
         if self.isatty {
-            let buf = buffer_pool.pop()?;
+            let buf = buffer_pool.pop_or_alloc()?.with_capacity(len);
             let op = StdRead::new(io::stdin(), buf);
             unsafe { compio_runtime::submit(op).await.take_buffer() }
         } else {
