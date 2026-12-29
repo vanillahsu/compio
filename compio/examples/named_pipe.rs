@@ -34,6 +34,8 @@ async fn main() {
     }
     #[cfg(unix)]
     {
+        use std::time::Duration;
+
         use compio::fs::pipe::OpenOptions;
         use nix::{sys::stat::Mode, unistd::mkfifo};
         use tempfile::tempdir;
@@ -43,9 +45,19 @@ async fn main() {
 
         mkfifo(&file, Mode::S_IRWXU).unwrap();
         let options = OpenOptions::new();
+        // It fails if there is no reader yet.
+        let open_sender = async {
+            loop {
+                match options.open_sender(&file).await {
+                    Err(e) if e.raw_os_error() == Some(nix::libc::ENXIO) => {
+                        compio::time::sleep(Duration::from_millis(1)).await
+                    }
+                    res => break res,
+                }
+            }
+        };
         let (mut rx, mut tx) =
-            futures_util::try_join!(options.open_receiver(&file), options.open_sender(&file))
-                .unwrap();
+            futures_util::try_join!(options.open_receiver(&file), open_sender).unwrap();
 
         let write = tx.write_all("Hello world!");
         let buffer = Vec::with_capacity(12);

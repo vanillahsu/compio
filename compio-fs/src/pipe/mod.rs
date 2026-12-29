@@ -196,6 +196,10 @@ impl OpenOptions {
     /// check if it is a pipe, and associate the pipe with the default event
     /// loop for reading.
     ///
+    /// It doesn't wait for a writer, but the first read does. With io_uring, it
+    /// waits until the file is opened for writing, so don't wait for it before
+    /// opening the other end in the same task.
+    ///
     /// # Errors
     ///
     /// If the file type check fails, this function will fail with
@@ -218,8 +222,9 @@ impl OpenOptions {
     /// If the file type check fails, this function will fail with
     /// `io::ErrorKind::InvalidInput`. If the file is not opened in
     /// read-write access mode and the file is not currently open for
-    /// reading, this function will fail with `ENXIO`. This function may
-    /// also fail with other standard OS errors.
+    /// reading, this function will fail with `ENXIO`. With io_uring, it waits
+    /// for a reader instead. This function may also fail with other standard OS
+    /// errors.
     pub async fn open_sender<P: AsRef<Path>>(&self, path: P) -> io::Result<Sender> {
         let file = self.open(path.as_ref(), PipeEnd::Sender).await?;
         Sender::from_file(file)
@@ -234,6 +239,12 @@ impl OpenOptions {
         #[cfg(target_os = "linux")]
         if self.read_write {
             options.read(true).write(true);
+        }
+
+        if is_polling() {
+            // Or it blocks a thread until the other end is opened, and can't
+            // be cancelled.
+            options.custom_flags(OFlags::NONBLOCK.bits() as _);
         }
 
         let file = options.open(path).await?;
@@ -269,7 +280,8 @@ enum PipeEnd {
 /// * [`io::ErrorKind::NotFound`] - There is no file at the specified path.
 /// * [`io::ErrorKind::InvalidInput`] - The file exists, but it is not a FIFO.
 /// * [`ENXIO`] - The file is a FIFO, but no process has it open for reading.
-///   Sleep for a while and try again.
+///   Sleep for a while and try again. With io_uring, it waits for a reader
+///   instead.
 /// * Other OS errors not specific to opening FIFO files.
 ///
 /// Opening a `Sender` from a FIFO file should look like this:
@@ -540,9 +552,13 @@ async fn is_fifo(file: &File) -> io::Result<bool> {
     Ok(file.metadata().await?.file_type().is_fifo())
 }
 
+fn is_polling() -> bool {
+    compio_runtime::Runtime::with_current(|r| r.driver_type()).is_polling()
+}
+
 /// Sets file's flags with O_NONBLOCK by fcntl.
 fn set_nonblocking(file: &impl AsFd) -> io::Result<()> {
-    if compio_runtime::Runtime::with_current(|r| r.driver_type()).is_polling() {
+    if is_polling() {
         let current_flags = fcntl_getfl(file)?;
         let flags = current_flags | OFlags::NONBLOCK;
         if flags != current_flags {
