@@ -94,7 +94,19 @@ impl<S: AsFd> Accept<S> {
     }
 
     fn poll_call(&mut self) -> Poll<io::Result<usize>> {
-        poll_io(|| self.call())
+        match poll_io(|| self.call()) {
+            // The kernel allocates the fd before it looks for a client, so it
+            // fails even if there is none. macOS looks for a client first, and
+            // drops it if this fails.
+            Poll::Ready(Err(e))
+                if cfg!(not(apple))
+                    && matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE))
+                    && !is_ready(self.fd.as_fd().as_raw_fd(), Readable) =>
+            {
+                Poll::Pending
+            }
+            res => res,
+        }
     }
 }
 
