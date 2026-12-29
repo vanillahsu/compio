@@ -14,7 +14,7 @@ pub async fn child_wait(mut child: process::Child) -> io::Result<process::ExitSt
     // Name the task: its location points here rather than into the code that
     // waited for the child, since this is an `async fn`.
     let meta = SpawnMeta::capture().named("process::wait");
-    compio_runtime::spawn_blocking_at(move || child.wait(), meta)
+    compio_runtime::spawn_blocking_io_at(move || child.wait(), meta)
         .await
         .resume_unwind()
         .expect("shouldn't be cancelled")

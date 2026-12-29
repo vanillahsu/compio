@@ -84,9 +84,23 @@ unsafe impl OpCode for CloseSocket {
     type Control = ();
 
     fn create_entry(&mut self, _: &mut Self::Control) -> OpEntry {
+        self.started = true;
         opcode::Close::new(Fd(self.fd.as_fd().as_raw_fd()))
             .build()
             .into()
+    }
+
+    fn create_entry_fallback(&mut self, _: &mut Self::Control) -> OpEntry {
+        // The entry above is not used.
+        self.started = false;
+        OpEntry::Blocking
+    }
+
+    unsafe fn set_result(&mut self, _: &mut Self::Control, res: &io::Result<usize>, _: &Extra) {
+        if matches!(res, Err(e) if e.raw_os_error() == Some(libc::ECANCELED)) {
+            // It was cancelled before the kernel ran it.
+            self.started = false;
+        }
     }
 
     fn call_blocking(&mut self, _: &mut Self::Control) -> io::Result<usize> {

@@ -74,15 +74,15 @@ use compio_driver::{SharedFd, op::AsyncifyFd};
 #[track_caller]
 pub(crate) fn spawn_blocking_named<T: Send + 'static>(
     name: &'static str,
-    f: impl (FnOnce() -> T) + Send + 'static,
-) -> impl Future<Output = T> {
+    f: impl (FnOnce() -> io::Result<T>) + Send + 'static,
+) -> impl Future<Output = io::Result<T>> {
     use compio_runtime::{ResumeUnwind, SpawnMeta};
 
     // Captured before the future, which is where the caller is lost.
     let meta = SpawnMeta::capture().named(name);
 
     async move {
-        compio_runtime::spawn_blocking_at(f, meta)
+        compio_runtime::spawn_blocking_io_at(f, meta)
             .await
             .resume_unwind()
             .expect("shouldn't be cancelled")

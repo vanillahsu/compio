@@ -13,7 +13,7 @@ pub async fn resolve_sock_addrs(
     // Name the task: its location points here rather than into the code that
     // asked for the address, since this is an `async fn`.
     let meta = SpawnMeta::capture().named("resolve");
-    compio_runtime::spawn_blocking_at(move || (host, port).to_socket_addrs(), meta)
+    compio_runtime::spawn_blocking_io_at(move || (host, port).to_socket_addrs(), meta)
         .await
         .resume_unwind()
         .expect("shouldn't be cancelled")

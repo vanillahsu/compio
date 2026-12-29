@@ -316,6 +316,7 @@ impl<S: AsFd> ShutdownSocket<S> {
 
 impl CloseSocket {
     pub(crate) fn call(&mut self) -> io::Result<usize> {
+        self.started = true;
         unsafe { close(self.fd.as_raw_fd()) };
         Ok(0)
     }

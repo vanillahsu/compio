@@ -24,6 +24,8 @@ use crate::sys::prelude::*;
 /// Close the file fd.
 pub struct CloseFile {
     pub(crate) fd: ManuallyDrop<OwnedFd>,
+    /// The fd is closed by the operation, or may be.
+    pub(crate) started: bool,
 }
 
 impl CloseFile {
@@ -31,6 +33,17 @@ impl CloseFile {
     pub fn new(fd: OwnedFd) -> Self {
         Self {
             fd: ManuallyDrop::new(fd),
+            started: false,
+        }
+    }
+}
+
+impl Drop for CloseFile {
+    fn drop(&mut self) {
+        // Don't leak the fd if the operation can't run.
+        if !self.started {
+            // SAFETY: It's not used any more.
+            unsafe { ManuallyDrop::drop(&mut self.fd) }
         }
     }
 }

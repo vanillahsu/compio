@@ -12,6 +12,7 @@ unsafe impl OpCode for CloseFile {
     }
 
     unsafe fn operate(&mut self, _: &mut (), _optr: *mut OVERLAPPED) -> Poll<io::Result<usize>> {
+        self.started = true;
         Poll::Ready(Ok(
             syscall!(BOOL, CloseHandle(self.fd.as_fd().as_raw_fd()))? as _,
         ))

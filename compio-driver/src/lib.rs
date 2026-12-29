@@ -160,6 +160,9 @@ impl Proactor {
 
     /// Run a task on the same workers as the driver's blocking operations.
     ///
+    /// The handle returns an error if there's no worker, and no thread can be
+    /// created. See [`AsyncifyPool::dispatch`].
+    ///
     /// # Panics
     ///
     /// Panics if the pool's thread limit is zero.

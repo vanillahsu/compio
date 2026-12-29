@@ -25,6 +25,7 @@ unsafe impl OpCode for CloseSocket {
     }
 
     unsafe fn operate(&mut self, _: &mut (), _optr: *mut OVERLAPPED) -> Poll<io::Result<usize>> {
+        self.started = true;
         Poll::Ready(Ok(
             syscall!(SOCKET, closesocket(self.fd.as_fd().as_raw_fd() as _))? as _,
         ))

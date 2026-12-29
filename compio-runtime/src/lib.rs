@@ -366,6 +366,36 @@ impl Runtime {
         )
     }
 
+    /// Same as [`Self::spawn_blocking_at`], but returns an error instead of
+    /// panicking if no thread can be created for the task.
+    ///
+    /// Plumbing for the other crates of compio, not covered by semver.
+    #[doc(hidden)]
+    pub fn spawn_blocking_io_at<T: Send + 'static>(
+        &self,
+        f: impl (FnOnce() -> io::Result<T>) + Send + 'static,
+        meta: SpawnMeta,
+    ) -> JoinHandle<io::Result<T>> {
+        let f = console::instrument_blocking(meta, f);
+        let driver = self.driver.clone();
+        self.spawn_at(
+            async move {
+                let task = driver.borrow().dispatch_blocking(f);
+                match task.await {
+                    Ok(res) => res,
+                    Err(e) => match e.try_into_spawn_error() {
+                        Ok(e) => Err(e),
+                        Err(JoinError::Panicked(e)) => resume_unwind(e),
+                        Err(JoinError::Cancelled) => {
+                            unreachable!("the pool runs every queued task")
+                        }
+                    },
+                }
+            },
+            SpawnMeta::untracked(),
+        )
+    }
+
     /// Attach a raw file descriptor/handle/socket to the runtime.
     ///
     /// You only need this when authoring your own high-level APIs. High-level
@@ -814,6 +844,15 @@ pub fn spawn_blocking_at<T: Send + 'static>(
     meta: SpawnMeta,
 ) -> JoinHandle<T> {
     Runtime::with_current(|r| r.spawn_blocking_at(f, meta))
+}
+
+/// See [`Runtime::spawn_blocking_io_at`].
+#[doc(hidden)]
+pub fn spawn_blocking_io_at<T: Send + 'static>(
+    f: impl (FnOnce() -> io::Result<T>) + Send + 'static,
+    meta: SpawnMeta,
+) -> JoinHandle<io::Result<T>> {
+    Runtime::with_current(|r| r.spawn_blocking_io_at(f, meta))
 }
 
 /// Submit an operation to the current runtime, and return a future for it.

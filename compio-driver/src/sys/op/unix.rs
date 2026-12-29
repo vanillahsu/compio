@@ -48,6 +48,7 @@ impl<S: AsFd> IntoInner for OpenFile<S> {
 
 impl CloseFile {
     pub(crate) fn call(&mut self, _: &mut ()) -> io::Result<usize> {
+        self.started = true;
         unsafe { ManuallyDrop::drop(&mut self.fd) };
         Ok(0)
     }
