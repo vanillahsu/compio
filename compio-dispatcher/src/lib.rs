@@ -18,6 +18,7 @@ use std::{
     io,
     num::NonZeroUsize,
     panic::{AssertUnwindSafe, catch_unwind},
+    sync::mpsc,
     thread::{self, available_parallelism},
 };
 
@@ -56,10 +57,13 @@ impl Dispatcher {
         // closures the threads run, and every worker belongs to this call.
         let meta = SpawnMeta::capture().named("dispatcher::worker");
 
+        let (started, starting) = mpsc::channel::<io::Result<()>>();
+        let mut spawn_error = None;
         let mut workers = Vec::with_capacity(nthreads);
         for index in 0..nthreads {
             let proactor_builder = proactor_builder.clone();
             let receiver = receiver.clone();
+            let started = started.clone();
 
             let thread_builder = thread::Builder::new();
             let thread_builder = if let Some(s) = stack_size {
@@ -80,30 +84,66 @@ impl Dispatcher {
             };
             let (handle, callback) = Oneshot.prepare::<()>();
             let worker = move || {
-                Runtime::builder()
-                    .with_proactor(proactor_builder)
-                    .thread_affinity(cpus)
-                    .build()
-                    .expect("cannot create compio runtime")
-                    .block_on_at(
-                        async move {
-                            while let Ok(spawning) = receiver.recv_async().await {
-                                let task = spawning.spawn();
-                                if concurrent {
-                                    task.detach()
-                                } else {
-                                    task.await.ok();
-                                }
+                let runtime = catch_unwind(AssertUnwindSafe(|| {
+                    Runtime::builder()
+                        .with_proactor(proactor_builder)
+                        .thread_affinity(cpus)
+                        .build()
+                }))
+                .unwrap_or_else(|panic| {
+                    std::mem::forget(panic);
+                    Err(io::Error::other("a dispatcher worker panicked at start"))
+                });
+                let runtime = match runtime {
+                    Ok(runtime) => runtime,
+                    Err(e) => {
+                        started.send(Err(e)).ok();
+                        return;
+                    }
+                };
+                started.send(Ok(())).ok();
+                runtime.block_on_at(
+                    async move {
+                        while let Ok(spawning) = receiver.recv_async().await {
+                            let task = spawning.spawn();
+                            if concurrent {
+                                task.detach()
+                            } else {
+                                task.await.ok();
                             }
-                        },
-                        meta,
-                    );
+                        }
+                    },
+                    meta,
+                );
+                // `build` waits for it if another worker can't start.
+                drop(runtime);
+                drop(started);
             };
-            thread_builder.spawn(move || {
+            let res = thread_builder.spawn(move || {
                 let result = catch_unwind(AssertUnwindSafe(worker));
                 ignore_panic(|| callback(result));
-            })?;
+            });
+            if let Err(e) = res {
+                spawn_error = Some(e);
+                break;
+            }
             workers.push(handle);
+        }
+        drop(started);
+
+        // Each worker sends one result.
+        let error = spawn_error.or_else(|| {
+            starting
+                .iter()
+                .take(workers.len())
+                .find_map(|result| result.err())
+        });
+        if let Some(e) = error {
+            // Stop the other workers, and wait until their resources are
+            // released.
+            drop(sender);
+            starting.iter().for_each(drop);
+            return Err(e);
         }
 
         Ok(Self {
@@ -113,7 +153,8 @@ impl Dispatcher {
         })
     }
 
-    /// Create the dispatcher with default config.
+    /// Create the dispatcher with default config. See
+    /// [`DispatcherBuilder::build`] for the errors.
     #[track_caller]
     pub fn new() -> io::Result<Self> {
         Self::builder().build()
@@ -150,7 +191,8 @@ impl Dispatcher {
     /// builder. So any configuration of the proactor's blocking pool will be
     /// applied to the dispatcher.
     ///
-    /// If all workers are busy, the task is queued without waiting.
+    /// If all workers are busy, the task is queued without waiting. If there's
+    /// no worker, and no thread can be created, the handle returns an error.
     ///
     /// # Panics
     ///
@@ -255,7 +297,12 @@ impl DispatcherBuilder {
         self
     }
 
-    /// Build the [`Dispatcher`].
+    /// Build the [`Dispatcher`], and wait until its workers are started.
+    ///
+    /// # Error
+    ///
+    /// If the thread or the runtime of a worker cannot be created, the other
+    /// workers are stopped, and the error is returned.
     #[track_caller]
     pub fn build(self) -> io::Result<Dispatcher> {
         Dispatcher::build(self)
