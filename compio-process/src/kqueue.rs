@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    io,
+    io, mem,
     os::fd::OwnedFd,
     process,
     sync::{Arc, Mutex, OnceLock, PoisonError},
@@ -48,9 +48,17 @@ struct Reaper {
 
 impl Reaper {
     fn get() -> Option<&'static Arc<Self>> {
-        static REAPER: OnceLock<Option<Arc<Reaper>>> = OnceLock::new();
+        static REAPER: OnceLock<Arc<Reaper>> = OnceLock::new();
+        static STARTING: Mutex<()> = Mutex::new(());
 
-        REAPER.get_or_init(|| Self::start().ok()).as_ref()
+        if REAPER.get().is_none() {
+            let _guard = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
+            if REAPER.get().is_none() {
+                // If it fails, try again for the next child.
+                REAPER.set(Self::start().ok()?).ok();
+            }
+        }
+        REAPER.get()
     }
 
     fn start() -> io::Result<Arc<Self>> {
@@ -116,6 +124,46 @@ impl Reaper {
     }
 }
 
+/// The children which could not be reaped because the resources were exhausted.
+/// They are tried again when another child is waited for or dropped.
+static ORPHANS: Mutex<Vec<process::Child>> = Mutex::new(Vec::new());
+
+/// Try again to reap the children in [`ORPHANS`].
+fn reap_orphans() {
+    let orphans = mem::take(&mut *ORPHANS.lock().unwrap_or_else(PoisonError::into_inner));
+    orphans.into_iter().for_each(reap);
+}
+
+/// Reap the child in background.
+fn reap(mut child: process::Child) {
+    // The status is cached, so it is cheap if the child has been waited for.
+    if let Ok(Some(_)) = child.try_wait() {
+        return;
+    }
+    let res = match Reaper::get() {
+        Some(reaper) => reaper.reap(child),
+        None => Err(child),
+    };
+    let Err(child) = res else {
+        return;
+    };
+    // It is exiting, or the resources are exhausted.
+    let child = Arc::new(Mutex::new(Some(child)));
+    let take = |child: &Mutex<Option<process::Child>>| {
+        child.lock().unwrap_or_else(PoisonError::into_inner).take()
+    };
+    let shared = child.clone();
+    let res = thread::Builder::new().spawn(move || take(&shared).map(|mut child| child.wait()));
+    if res.is_err()
+        && let Some(child) = take(&child)
+    {
+        ORPHANS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(child);
+    }
+}
+
 /// Reaps the child in background if it is dropped before the child exits.
 struct ReapOnDrop(Option<process::Child>);
 
@@ -127,26 +175,15 @@ impl ReapOnDrop {
 
 impl Drop for ReapOnDrop {
     fn drop(&mut self) {
-        // The status is cached, so it is cheap if the child has been waited
-        // for.
-        let Some(mut child) = self.0.take() else {
-            return;
-        };
-        if let Ok(Some(_)) = child.try_wait() {
-            return;
-        }
-        let res = match Reaper::get() {
-            Some(reaper) => reaper.reap(child),
-            None => Err(child),
-        };
-        if let Err(mut child) = res {
-            // It is exiting, or the resources are exhausted.
-            thread::Builder::new().spawn(move || child.wait()).ok();
+        if let Some(child) = self.0.take() {
+            reap_orphans();
+            reap(child);
         }
     }
 }
 
 pub async fn child_wait(child: process::Child) -> io::Result<process::ExitStatus> {
+    reap_orphans();
     let mut child = ReapOnDrop(Some(child));
     match exit_queue(child.get_mut()) {
         Ok(kq) => {
@@ -160,8 +197,8 @@ pub async fn child_wait(child: process::Child) -> io::Result<process::ExitStatus
             if let Some(status) = child.get_mut().try_wait()? {
                 return Ok(status);
             }
-            let child = child.0.take().expect("the child is only taken in drop");
-            unix::child_wait(child).await
+            // It is still reaped if the closure is dropped without running.
+            unix::blocking_wait(move || child.get_mut().wait()).await
         }
     }
 }
@@ -169,3 +206,115 @@ pub async fn child_wait(child: process::Child) -> io::Result<process::ExitStatus
 // For trait impls and fallback.
 #[path = "unix.rs"]
 mod unix;
+
+#[cfg(test)]
+mod tests {
+    use std::{fs::File, process::Command};
+
+    use super::*;
+
+    /// Run the test in a new process, because the reaper is global.
+    fn in_child(name: &str, script: &str) -> bool {
+        const VAR: &str = "COMPIO_TEST_REAPER";
+        if std::env::var_os(VAR).is_some() {
+            return true;
+        }
+        let output = Command::new("sh")
+            .args(["-c", &format!("{script} exec \"$0\" \"$@\"")])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture", "--test-threads=1"])
+            .env(VAR, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        false
+    }
+
+    /// The reaper is started later if there is no fd for it.
+    #[test]
+    fn restart() {
+        if !in_child("sys::tests::restart", "ulimit -n 64;") {
+            return;
+        }
+        let mut files = Vec::new();
+        while let Ok(file) = File::open("/dev/null") {
+            files.push(file);
+        }
+        assert!(Reaper::get().is_none());
+        drop(files);
+        assert!(Reaper::get().is_some());
+    }
+
+    /// A child which runs until its stdin is dropped.
+    fn spawn() -> (process::ChildStdin, process::Child) {
+        let mut child = Command::new("cat")
+            .stdin(process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        (child.stdin.take().unwrap(), child)
+    }
+
+    fn orphans() -> usize {
+        ORPHANS.lock().unwrap().len()
+    }
+
+    fn wait_for_orphans() {
+        let start = std::time::Instant::now();
+        while orphans() > 0 {
+            assert!(start.elapsed() < std::time::Duration::from_secs(10));
+            thread::sleep(std::time::Duration::from_millis(10));
+            reap_orphans();
+        }
+    }
+
+    /// The child is not lost if neither fd nor thread is available, or if the
+    /// wait is cancelled in this case.
+    #[test]
+    fn exhausted() {
+        let script = "ulimit -n 64; export RUST_MIN_STACK=1125899906842624;";
+        if !in_child("sys::tests::exhausted", script) {
+            return;
+        }
+        let runtime = compio_runtime::Runtime::new().unwrap();
+        let (a_stdin, a) = spawn();
+        let (b_stdin, b) = spawn();
+        let mut files = Vec::new();
+        while let Ok(file) = File::open("/dev/null") {
+            files.push(file);
+        }
+        runtime.block_on(async {
+            child_wait(a).await.unwrap_err();
+            assert_eq!(orphans(), 1);
+            let mut wait = std::pin::pin!(child_wait(b));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(wait.as_mut().poll(&mut cx).is_pending());
+        });
+        drop(runtime);
+        assert_eq!(orphans(), 2);
+        drop((files, a_stdin, b_stdin));
+        wait_for_orphans();
+    }
+
+    /// The child is not lost if no thread can be created.
+    #[test]
+    fn no_thread() {
+        // The default stack is larger than the address space.
+        let script = "export RUST_MIN_STACK=1125899906842624;";
+        if !in_child("sys::tests::no_thread", script) {
+            return;
+        }
+        let (stdin, child) = spawn();
+        drop(ReapOnDrop(Some(child)));
+        assert_eq!(orphans(), 1);
+        // It is still running.
+        reap_orphans();
+        assert_eq!(orphans(), 1);
+        drop(stdin);
+        wait_for_orphans();
+    }
+}

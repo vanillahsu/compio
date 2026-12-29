@@ -10,11 +10,19 @@ use compio_runtime::{ResumeUnwind, Runtime, SpawnMeta};
 
 use crate::{ChildStderr, ChildStdin, ChildStdout};
 
+// The kqueue version only needs the function below.
+#[allow(dead_code)]
 pub async fn child_wait(mut child: process::Child) -> io::Result<process::ExitStatus> {
+    blocking_wait(move || child.wait()).await
+}
+
+pub async fn blocking_wait(
+    wait: impl FnOnce() -> io::Result<process::ExitStatus> + Send + 'static,
+) -> io::Result<process::ExitStatus> {
     // Name the task: its location points here rather than into the code that
     // waited for the child, since this is an `async fn`.
     let meta = SpawnMeta::capture().named("process::wait");
-    compio_runtime::spawn_blocking_io_at(move || child.wait(), meta)
+    compio_runtime::spawn_blocking_io_at(wait, meta)
         .await
         .resume_unwind()
         .expect("shouldn't be cancelled")
