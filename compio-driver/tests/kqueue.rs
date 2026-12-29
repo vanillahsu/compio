@@ -1388,6 +1388,70 @@ fn resubmitted_among_ready_fds() {
     }
 }
 
+/// Small writes to a regular file don't wait for an event, and are in order.
+#[test]
+fn write_file() {
+    let mut driver = Proactor::new().unwrap();
+    let mut file = tempfile::tempfile().unwrap();
+    let fd = SharedFd::new(file.try_clone().unwrap());
+
+    let mut pending = Vec::new();
+    let mut expected = Vec::new();
+    for i in 0..100u8 {
+        expected.extend([i; 3]);
+        let res = if i % 2 == 0 {
+            driver
+                .push(WriteOp::new(fd.clone(), vec![i; 3]))
+                .map_ready(|res| res.0)
+                .map_pending(|key| pending.push(Box::new(key) as Box<dyn std::any::Any>))
+        } else {
+            driver
+                .push(WriteVectored::new(fd.clone(), [vec![i; 2], vec![i]]))
+                .map_ready(|res| res.0)
+                .map_pending(|key| pending.push(Box::new(key) as Box<dyn std::any::Any>))
+        };
+        match res {
+            PushEntry::Ready(res) => assert_eq!(res.unwrap(), 3),
+            // Timers and other tasks should be able to run.
+            PushEntry::Pending(()) => assert!(i >= 8),
+        }
+    }
+    assert!(!pending.is_empty());
+
+    let start = Instant::now();
+    let mut data = Vec::new();
+    while data.len() < expected.len() {
+        assert!(start.elapsed() < TIMEOUT);
+        driver.poll(Some(Duration::from_millis(10))).ok();
+        io::Seek::rewind(&mut file).unwrap();
+        data.clear();
+        file.read_to_end(&mut data).unwrap();
+        io::Seek::seek(&mut file, io::SeekFrom::End(0)).unwrap();
+    }
+    assert_eq!(data, expected);
+}
+
+/// A shared memory object looks like a regular file, but the kernel rejects its
+/// events.
+#[cfg(target_os = "freebsd")]
+#[test]
+fn write_memfd() {
+    let mut driver = Proactor::new().unwrap();
+    let raw = unsafe { libc::memfd_create(c"compio".as_ptr(), 0) };
+    assert!(raw >= 0, "{}", io::Error::last_os_error());
+    let file = unsafe { File::from_raw_fd(raw) };
+    let fd = SharedFd::new(file.try_clone().unwrap());
+
+    for len in std::iter::repeat_n(10, 100).chain([5000]) {
+        let res = match driver.push(WriteOp::new(fd.clone(), vec![1u8; len])) {
+            PushEntry::Ready(res) => res.0,
+            PushEntry::Pending(key) => wait(&mut driver, key),
+        };
+        assert_eq!(res.unwrap(), len);
+    }
+    assert_eq!(file.metadata().unwrap().len(), 6000);
+}
+
 /// The error of a listener which is shut down is returned only once. It should
 /// not be lost if the event is not dispatched before the next accept.
 #[cfg(target_os = "freebsd")]

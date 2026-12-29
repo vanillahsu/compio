@@ -1,12 +1,10 @@
-#[cfg(aio)]
-use std::time::Instant;
 use std::{
     collections::VecDeque,
     io,
     os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd},
     sync::Arc,
     task::{Poll, Waker},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use rustix::fs::{FileType, fstat};
@@ -49,6 +47,12 @@ const MAX_EVENTS_PER_POLL: usize = 16;
 /// next poll. A task that keeps writing never waits if the reader is fast, and
 /// neither timers nor other tasks could run.
 const MAX_INLINE_OPS: usize = 32;
+
+/// How often to look at the clock among them.
+const INLINE_CHECK_INTERVAL: usize = 8;
+
+/// They also stop after this time, because a regular file may be slow.
+const MAX_INLINE_TIME: Duration = Duration::from_micros(100);
 
 /// The longest timeout passed to the kernel. macOS rejects timeouts of `2^31`
 /// seconds and above, so anything longer than this waits without a timeout.
@@ -120,13 +124,13 @@ pub(crate) fn write_space(fd: BorrowedFd<'_>) -> io::Result<usize> {
 }
 
 /// Whether the fd is a device, but not a terminal.
-fn is_plain_device(fd: RawFd) -> bool {
+fn is_plain_file(fd: RawFd) -> bool {
     // SAFETY: the fd is only borrowed here, and the calls fail if it is closed.
     let stat = fstat(unsafe { BorrowedFd::borrow_raw(fd) });
     stat.is_ok_and(|stat| {
         matches!(
             FileType::from_raw_mode(stat.st_mode as _),
-            FileType::CharacterDevice | FileType::BlockDevice
+            FileType::CharacterDevice | FileType::BlockDevice | FileType::RegularFile
         )
     }) && unsafe { libc::isatty(fd) } == 0
 }
@@ -296,6 +300,8 @@ pub(crate) struct Driver {
     /// The number of ops completed by [`Decision::TryInOrder`] since the last
     /// poll.
     inline_ops: usize,
+    /// The time of the first one of them.
+    inline_start: Option<Instant>,
     slots: Vec<FdSlot>,
     pool: AsyncifyPool<CompletionQueue>,
     cancelled: Vec<Entry>,
@@ -354,6 +360,7 @@ impl Driver {
             leftover: false,
             recheck: false,
             inline_ops: 0,
+            inline_start: None,
             slots: Vec::new(),
             pool,
             cancelled: Vec::new(),
@@ -573,6 +580,22 @@ impl Driver {
         }
     }
 
+    /// Whether an op of [`Decision::TryInOrder`] can be performed now.
+    fn can_try_inline(&mut self) -> bool {
+        if self.inline_ops >= MAX_INLINE_OPS {
+            return false;
+        }
+        if self.inline_ops.is_multiple_of(INLINE_CHECK_INTERVAL) {
+            let now = Instant::now();
+            let start = *self.inline_start.get_or_insert(now);
+            if now.duration_since(start) >= MAX_INLINE_TIME {
+                self.inline_ops = MAX_INLINE_OPS;
+                return false;
+            }
+        }
+        true
+    }
+
     /// Submit an op after its [`Decision`] is made.
     pub fn submit(&mut self, key: ErasedKey, decision: Decision) -> Poll<io::Result<usize>> {
         match decision {
@@ -595,7 +618,7 @@ impl Driver {
                     .get_mut(arg.fd as usize)
                     .is_none_or(|slot| slot.queue(arg.interest).is_empty());
                 if idle
-                    && self.inline_ops < MAX_INLINE_OPS
+                    && self.can_try_inline()
                     && let Poll::Ready(res) = key.borrow().carrier.operate()
                 {
                     self.inline_ops += 1;
@@ -765,9 +788,10 @@ impl Driver {
         // Some devices can't be waited for, such as `/dev/urandom`, and
         // `/dev/null` on macOS. Most of them are always ready like regular
         // files, but not all, such as `/dev/sysmouse`. macOS also rejects
-        // `/dev/tty`, but reading it blocks.
+        // `/dev/tty`, but reading it blocks. The shared memory objects of
+        // FreeBSD look like regular files, but can't be waited for.
         let unsupported =
-            matches!(code, libc::EINVAL | libc::ENODEV | libc::EOPNOTSUPP) && is_plain_device(fd);
+            matches!(code, libc::EINVAL | libc::ENODEV | libc::EOPNOTSUPP) && is_plain_file(fd);
         // None of the waiters could be woken by the kernel.
         while let Some(key) = self
             .slots
@@ -1013,6 +1037,7 @@ impl Driver {
 
     pub fn poll(&mut self, mut timeout: Option<Duration>) -> io::Result<()> {
         self.inline_ops = 0;
+        self.inline_start = None;
         self.inline_budget.reset();
         self.leftover = self.has_events();
         if self.leftover {

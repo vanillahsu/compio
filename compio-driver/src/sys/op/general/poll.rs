@@ -179,21 +179,7 @@ impl Stream {
         if fcntl_getfl(fd)?.contains(OFlags::NONBLOCK) {
             return Ok(None);
         }
-        Self::of(fd)
-    }
-
-    /// The same as [`Self::of_blocking`] if the fd is known to be blocking.
-    fn of(fd: BorrowedFd<'_>) -> io::Result<Option<Self>> {
-        let stat = fstat(fd)?;
-        Ok(match FileType::from_raw_mode(stat.st_mode as _) {
-            // Named pipes are sockets internally on macOS, and are writable
-            // with any space. Only the anonymous ones have no device.
-            #[cfg(target_vendor = "apple")]
-            FileType::Fifo if stat.st_dev != 0 => Some(Self::Socket),
-            FileType::Fifo => Some(Self::Pipe),
-            FileType::Socket if socket_type(fd)? == SocketType::STREAM => Some(Self::Socket),
-            _ => None,
-        })
+        Ok(BlockingFile::of(fd)?.stream())
     }
 
     /// The number of bytes that can be written now without waiting. The caller
@@ -275,6 +261,40 @@ impl Stream {
     }
 }
 
+/// The kind of a blocking fd to write to.
+#[derive(Debug, Clone, Copy)]
+enum BlockingFile {
+    Stream(Stream),
+    /// A regular file. It is always writable.
+    Regular,
+    Other,
+}
+
+impl BlockingFile {
+    fn of(fd: BorrowedFd<'_>) -> io::Result<Self> {
+        let stat = fstat(fd)?;
+        Ok(match FileType::from_raw_mode(stat.st_mode as _) {
+            // Named pipes are sockets internally on macOS, and are writable
+            // with any space. Only the anonymous ones have no device.
+            #[cfg(target_vendor = "apple")]
+            FileType::Fifo if stat.st_dev != 0 => Self::Stream(Stream::Socket),
+            FileType::Fifo => Self::Stream(Stream::Pipe),
+            FileType::Socket if socket_type(fd)? == SocketType::STREAM => {
+                Self::Stream(Stream::Socket)
+            }
+            FileType::RegularFile => Self::Regular,
+            _ => Self::Other,
+        })
+    }
+
+    fn stream(self) -> Option<Stream> {
+        match self {
+            Self::Stream(stream) => Some(stream),
+            Self::Regular | Self::Other => None,
+        }
+    }
+}
+
 /// FreeBSD lets the reader copy from the writer directly if there are at least
 /// 8192 bytes, and the writer waits even if the pipe is empty.
 const MAX_CHUNK: usize = 4096;
@@ -288,13 +308,13 @@ const MAX_STREAM_WRITE: usize = 65536;
 /// A large write waits first, because it is likely to fill the pipe, and the
 /// writer would fail once each time before waiting for the reader.
 ///
-/// If the fd is a blocking [`Stream`], such as an inherited stdout, it is only
-/// tried after the writes submitted earlier. It always waits for other blocking
-/// fds. `stream` is set if it is found out here.
+/// If the fd is a blocking [`Stream`] or a regular file, such as an inherited
+/// stdout, it is only tried after the writes submitted earlier. It always waits
+/// for other blocking fds. `file` is set if it is found out here.
 fn decide_write(
     fd: BorrowedFd<'_>,
     len: usize,
-    stream: &mut Option<Stream>,
+    file: &mut Option<BlockingFile>,
     write: impl FnMut() -> io::Result<usize>,
 ) -> io::Result<Decision> {
     const MAX_LEN: usize = 4096;
@@ -305,8 +325,8 @@ fn decide_write(
         }
         #[cfg(kqueue)]
         if len > 0 {
-            *stream = Stream::of(fd)?;
-            if stream.is_some() {
+            let kind = *file.insert(BlockingFile::of(fd)?);
+            if !matches!(kind, BlockingFile::Other) {
                 return Ok(Decision::TryInOrder(crate::WaitArg::writable(
                     fd.as_raw_fd(),
                 )));
@@ -314,7 +334,7 @@ fn decide_write(
         }
     }
     #[cfg(not(kqueue))]
-    let _ = stream;
+    let _ = file;
     Ok(Decision::wait_writable(fd.as_raw_fd()))
 }
 
@@ -351,8 +371,8 @@ fn write_slices(
 #[doc(hidden)]
 #[derive(Debug, Default)]
 pub struct WriteControl {
-    /// The kind of the blocking stream if it is known already.
-    stream: Option<Stream>,
+    /// The kind of the blocking fd if it is known already.
+    file: Option<BlockingFile>,
 }
 
 unsafe impl<T: IoBuf, S: AsFd> OpCode for Write<T, S> {
@@ -360,7 +380,7 @@ unsafe impl<T: IoBuf, S: AsFd> OpCode for Write<T, S> {
 
     fn pre_submit(&mut self, control: &mut Self::Control) -> io::Result<Decision> {
         let fd = self.fd.as_fd();
-        decide_write(fd, self.buffer.buf_len(), &mut control.stream, || {
+        decide_write(fd, self.buffer.buf_len(), &mut control.file, || {
             write_buf(fd, None, self.buffer.as_init())
         })
     }
@@ -371,8 +391,8 @@ unsafe impl<T: IoBuf, S: AsFd> OpCode for Write<T, S> {
 
     fn operate(&mut self, control: &mut Self::Control) -> Poll<io::Result<usize>> {
         let fd = self.fd.as_fd();
-        let stream = match control.stream {
-            Some(stream) => Some(stream),
+        let stream = match control.file {
+            Some(file) => file.stream(),
             None => Stream::of_blocking(fd)?,
         };
         poll_io(|| write_buf(fd, stream, self.buffer.as_init()))
