@@ -244,6 +244,28 @@ fn panic_in_delayed_op() {
     assert!(res.is_err());
 }
 
+/// The panic of a delayed op is not resumed when it's cancelled, because it may
+/// be in a destructor.
+#[test]
+fn cancel_panicked_delayed_op() {
+    let mut driver = driver();
+    let (rx, _tx) = filled();
+    let _delayed = exhaust(&mut driver, &rx, &mut 0);
+
+    let panics = Rc::new(Cell::new(false));
+    let socket = Panicking(UnixStream::pair().unwrap().0, panics.clone());
+    let op = Recv::new(socket, Vec::<u8>::with_capacity(1), RecvFlags::empty());
+    let PushEntry::Pending(key) = driver.push(op) else {
+        panic!("it should be delayed")
+    };
+    panics.set(true);
+    driver.poll(None).unwrap();
+    panics.set(false);
+
+    let res = driver.cancel(key).expect("the op is completed");
+    assert_eq!(res.0.unwrap_err().kind(), io::ErrorKind::Other);
+}
+
 /// An op which is not delayed doesn't overtake the delayed ones.
 #[test]
 fn shutdown_after_delayed_send() {

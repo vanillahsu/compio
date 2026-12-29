@@ -187,14 +187,19 @@ impl Proactor {
     ///
     /// The cancellation is not reliable. The underlying operation may continue,
     /// but just don't return from [`Proactor::poll`].
+    ///
+    /// Unlike [`Proactor::pop`], it doesn't resume the panic of a blocking
+    /// operation, because it's usually called in destructors. The result is an
+    /// error of [`ErrorKind::Other`] then.
+    ///
+    /// [`ErrorKind::Other`]: io::ErrorKind::Other
     pub fn cancel<T: OpCode>(&mut self, key: Key<T>) -> Option<BufResult<usize, T>> {
         instrument!(compio_log::Level::DEBUG, "cancel", ?key);
         if key.set_cancelled() {
             return None;
         }
         if key.is_unique() && key.has_result() {
-            let (res, buf) = key.take_result().into_parts();
-            Some(BufResult(resume_unwind_io(res), buf))
+            Some(key.take_result())
         } else {
             self.driver.cancel(key.erase());
             None
