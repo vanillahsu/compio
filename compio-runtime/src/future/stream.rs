@@ -357,12 +357,26 @@ where
 pub struct SubmitMultiStream<F: SubmitMultiFactory> {
     factory: F,
     op: Option<SubmitMultiManaged<F::Op, F::Buffer>>,
+    keep_empty: bool,
 }
 
 impl<F: SubmitMultiFactory> SubmitMultiStream<F> {
     /// Creates a new [`SubmitMultiStream`] with `factory`.
     pub fn new(factory: F) -> Self {
-        Self { factory, op: None }
+        Self {
+            factory,
+            op: None,
+            keep_empty: false,
+        }
+    }
+
+    /// Yield empty buffers instead of taking them as EOF.
+    ///
+    /// Use it for datagram sockets: they have no EOF, and an empty datagram is
+    /// a valid one.
+    pub fn keep_empty(mut self) -> Self {
+        self.keep_empty = true;
+        self
     }
 }
 
@@ -373,11 +387,12 @@ where
     type Item = io::Result<F::Buffer>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let keep_empty = self.keep_empty;
         loop {
             match &mut self.op {
                 Some(op) => match std::task::ready!(Pin::new(op).poll_next(cx)) {
                     Some(Ok(Some(buffer))) => {
-                        if buffer.is_empty() {
+                        if buffer.is_empty() && !keep_empty {
                             break Poll::Ready(None);
                         } else {
                             break Poll::Ready(Some(Ok(buffer)));

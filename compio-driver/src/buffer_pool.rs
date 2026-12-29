@@ -287,6 +287,26 @@ impl BufferPool {
         }))
     }
 
+    /// Allocate an empty buffer that doesn't belong to the pool.
+    ///
+    /// The kernel doesn't select a buffer if an empty datagram is received.
+    #[cfg(io_uring)]
+    pub(crate) fn alloc_detached(&self) -> io::Result<BufferRef> {
+        let shared = self.shared()?;
+        let alloc = shared.alloc();
+        let cap = shared.len();
+
+        Ok(BufferRef {
+            alloc,
+            len: 0,
+            cap,
+            full_cap: cap,
+            shared: Weak::new(),
+            ptr: alloc.allocate(cap),
+            buffer_id: 0,
+        })
+    }
+
     /// Reset the `buffer_id` so that it's available for kernel to use, return
     /// whether a buffer has been reset.
     ///

@@ -1,4 +1,4 @@
-use std::net::Ipv6Addr;
+use std::{net::Ipv6Addr, num::NonZeroU16};
 
 use compio_io::{
     AsyncReadManaged, AsyncReadMulti, AsyncWriteExt,
@@ -270,4 +270,105 @@ async fn test_uds_recv_multi() {
     let buffer = stream.read_multi(0).try_collect::<Vec<_>>().await.unwrap();
     assert_eq!(buffer.len(), 1);
     assert_eq!(&*buffer[0], b"test");
+}
+
+/// Create two sockets. The first one has received "a", an empty datagram, and
+/// "b" from the second one.
+async fn udp_with_empty_datagram() -> (UdpSocket, UdpSocket) {
+    let rx = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+    let tx = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+    rx.connect(tx.local_addr().unwrap()).await.unwrap();
+    tx.connect(rx.local_addr().unwrap()).await.unwrap();
+    for data in ["a", "", "b"] {
+        tx.send(data).await.unwrap();
+    }
+    (rx, tx)
+}
+
+#[compio_macros::test]
+async fn test_udp_empty_datagram_managed() {
+    let (rx, tx) = udp_with_empty_datagram().await;
+    for data in ["a", "", "b"] {
+        let buffer = rx.recv_managed(0).await.unwrap().unwrap();
+        assert_eq!(&*buffer, data.as_bytes());
+    }
+
+    let (rx, tx2) = udp_with_empty_datagram().await;
+    for data in ["a", "", "b"] {
+        let (buffer, addr) = rx.recv_from_managed(0).await.unwrap().unwrap();
+        assert_eq!(&*buffer, data.as_bytes());
+        assert_eq!(addr, tx2.local_addr().unwrap());
+    }
+
+    let (rx, tx3) = udp_with_empty_datagram().await;
+    for data in ["a", "", "b"] {
+        let (buffer, _, addr, flags) = rx
+            .recv_msg_managed(0, Vec::with_capacity(64))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&*buffer, data.as_bytes());
+        assert_eq!(addr, tx3.local_addr().unwrap());
+        assert_eq!(flags, ReturnFlags::empty());
+    }
+    drop(tx);
+}
+
+#[compio_macros::test]
+async fn test_udp_empty_datagram_multi() {
+    let (rx, _tx) = udp_with_empty_datagram().await;
+    let mut stream = std::pin::pin!(rx.recv_multi(0));
+    for data in ["a", "", "b"] {
+        let buffer = stream.next().await.unwrap().unwrap();
+        assert_eq!(&*buffer, data.as_bytes());
+    }
+
+    let (rx, tx) = udp_with_empty_datagram().await;
+    let addr = tx.local_addr().unwrap();
+    let mut stream = std::pin::pin!(rx.recv_from_multi());
+    for data in ["a", "", "b"] {
+        let result = stream.next().await.unwrap().unwrap();
+        assert_eq!(result.data(), data.as_bytes());
+        assert_eq!(result.addr().and_then(|a| a.as_socket()), Some(addr));
+    }
+
+    let (rx, tx) = udp_with_empty_datagram().await;
+    let addr = tx.local_addr().unwrap();
+    let mut stream = std::pin::pin!(rx.recv_msg_multi(64));
+    for data in ["a", "", "b"] {
+        let result = stream.next().await.unwrap().unwrap();
+        assert_eq!(result.data(), data.as_bytes());
+        assert_eq!(result.addr().and_then(|a| a.as_socket()), Some(addr));
+        assert_eq!(result.flags(), ReturnFlags::empty());
+    }
+}
+
+/// An empty datagram doesn't use up the buffers of the pool.
+#[compio_macros::test(with_proactor(buffer_pool_size = NonZeroU16::new(2).unwrap()))]
+async fn test_udp_many_empty_datagrams() {
+    let rx = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+    let tx = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+    tx.connect(rx.local_addr().unwrap()).await.unwrap();
+    let mut stream = std::pin::pin!(rx.recv_multi(0));
+    for _ in 0..100 {
+        tx.send("").await.unwrap();
+        assert!(stream.next().await.unwrap().unwrap().is_empty());
+        tx.send("x").await.unwrap();
+        assert_eq!(&*stream.next().await.unwrap().unwrap(), b"x");
+    }
+}
+
+/// Some platforms return 0 bytes without an address in this case, others wait.
+#[cfg(target_vendor = "apple")]
+#[compio_macros::test]
+async fn test_udp_shut_down() {
+    use std::os::fd::AsFd;
+
+    let (rx, _tx) = udp_with_empty_datagram().await;
+    socket2::SockRef::from(&rx.as_fd())
+        .shutdown(std::net::Shutdown::Read)
+        .unwrap();
+    assert!(rx.recv_from_managed(0).await.unwrap().is_none());
+    let res = rx.recv_msg_managed(0, Vec::with_capacity(64)).await;
+    assert!(res.unwrap().is_none());
 }

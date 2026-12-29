@@ -215,8 +215,12 @@ impl UdpSocket {
     ///
     /// If `len` == 0, will use buffer pool's inner buffer size as the max len;
     /// if `len` > 0, `min(len, inner buffer size)` will be the read max len.
+    ///
+    /// The buffer is empty if an empty datagram is received.
     pub async fn recv_managed(&self, len: usize) -> io::Result<Option<BufferRef>> {
-        self.inner.recv_managed(len, RecvFlags::empty()).await
+        self.inner
+            .recv_datagram_managed(len, RecvFlags::empty())
+            .await
     }
 
     /// Read some bytes from this source and return a stream of [`BufferRef`]s.
@@ -224,8 +228,10 @@ impl UdpSocket {
     /// If `len` == 0, will use buffer pool's inner buffer size as the max len
     /// of each buffer; if `len` > 0, `min(len, inner buffer size)` will be
     /// the read max len of each buffer.
+    ///
+    /// An empty datagram gives an empty buffer, and doesn't end the stream.
     pub fn recv_multi(&self, len: usize) -> impl Stream<Item = io::Result<BufferRef>> {
-        self.inner.recv_multi(len, RecvFlags::empty())
+        self.inner.recv_datagram_multi(len, RecvFlags::empty())
     }
 
     /// Sends some data to the socket from the buffer, returning the original
@@ -278,6 +284,8 @@ impl UdpSocket {
     ///
     /// If `len` == 0, will use buffer pool's inner buffer size as the max len;
     /// if `len` > 0, `min(len, inner buffer size)` will be the read max len
+    ///
+    /// The buffer is empty if an empty datagram is received.
     pub async fn recv_from_managed(
         &self,
         len: usize,
@@ -288,10 +296,12 @@ impl UdpSocket {
             .await?;
         let ret = match res {
             Some((buffer, addr)) => {
-                let addr = addr
-                    .expect("should have addr")
-                    .as_socket()
-                    .expect("should be SocketAddr");
+                let addr = addr.and_then(|addr| addr.as_socket());
+                if addr.is_none() && buffer.is_empty() {
+                    // It isn't a datagram, the socket is shut down.
+                    return Ok(None);
+                }
+                let addr = addr.expect("should be SocketAddr");
                 Some((buffer, addr))
             }
             None => None,
@@ -351,6 +361,8 @@ impl UdpSocket {
     ///
     /// If `len` == 0, will use buffer pool's inner buffer size as the max len;
     /// if `len` > 0, `min(len, inner buffer size)` will be the read max len
+    ///
+    /// The buffer is empty if an empty datagram is received.
     pub async fn recv_msg_managed<C: IoBufMut>(
         &self,
         len: usize,
@@ -358,14 +370,16 @@ impl UdpSocket {
     ) -> io::Result<Option<(BufferRef, C, SocketAddr, ReturnFlags)>> {
         let res = self
             .inner
-            .recv_msg_managed(len, control, RecvFlags::empty())
+            .recv_msg_datagram_managed(len, control, RecvFlags::empty())
             .await?;
         let ret = match res {
             Some((buffer, control, addr, flags)) => {
-                let addr = addr
-                    .expect("should have addr")
-                    .as_socket()
-                    .expect("should be SocketAddr");
+                let addr = addr.and_then(|addr| addr.as_socket());
+                if addr.is_none() && buffer.is_empty() {
+                    // It isn't a datagram, the socket is shut down.
+                    return Ok(None);
+                }
+                let addr = addr.expect("should be SocketAddr");
                 Some((buffer, control, addr, flags))
             }
             None => None,

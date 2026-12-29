@@ -140,6 +140,16 @@ impl<S> TakeBuffer for ReadManaged<S> {
     }
 }
 
+/// The buffer of a receive for which the kernel selected none.
+///
+/// There's nothing to store if an empty datagram is received, but it's still a
+/// datagram. The other drivers return an empty buffer in this case, too.
+fn empty_buffer(res: &io::Result<usize>, pool: &BufferPool) -> Option<BufferRef> {
+    matches!(res, Ok(0))
+        .then(|| pool.alloc_detached().ok())
+        .flatten()
+}
+
 /// Receive data from remote.
 pub struct RecvManaged<S> {
     fd: S,
@@ -180,8 +190,9 @@ unsafe impl<S: AsSocketState> OpCode for RecvManaged<S> {
         entry.into()
     }
 
-    unsafe fn set_result(&mut self, _: &mut Self::Control, _: &io::Result<usize>, extra: &Extra) {
+    unsafe fn set_result(&mut self, _: &mut Self::Control, res: &io::Result<usize>, extra: &Extra) {
         let Ok(buffer_id) = extra.buffer_id() else {
+            self.buffer = empty_buffer(res, &self.buffer_pool);
             return;
         };
         let buffer = self
@@ -280,11 +291,12 @@ unsafe impl<S: AsSocketState> OpCode for RecvFromManaged<S> {
     unsafe fn set_result(
         &mut self,
         control: &mut Self::Control,
-        _: &io::Result<usize>,
+        res: &io::Result<usize>,
         extra: &Extra,
     ) {
         self.name_len = control.msg.msg_namelen;
         let Ok(buffer_id) = extra.buffer_id() else {
+            self.buffer = empty_buffer(res, &self.buffer_pool);
             return;
         };
         let buffer = self

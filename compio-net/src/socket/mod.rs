@@ -15,8 +15,7 @@ use compio_driver::op::Disconnect;
 #[cfg(unix)]
 use compio_driver::op::{Bind, CreateSocket, Listen, ShutdownSocket};
 use compio_driver::{
-    AsFd, AsRawFd, BorrowedFd, BufferRef, OpCode, RawFd, ResultTakeBuffer, SharedFd, TakeBuffer,
-    ToSharedFd,
+    AsFd, AsRawFd, BorrowedFd, BufferRef, OpCode, RawFd, SharedFd, TakeBuffer, ToSharedFd,
     op::{
         Accept, BufResultExt, CloseSocket, Connect, Recv, RecvFlags, RecvFrom, RecvFromManaged,
         RecvFromMulti, RecvFromMultiResult, RecvFromVectored, RecvManaged, RecvMsg, RecvMsgManaged,
@@ -26,7 +25,9 @@ use compio_driver::{
     },
     syscall,
 };
-use compio_runtime::{Attacher, Runtime, SubmitMulti, SubmitMultiStream, fd::PollFd};
+use compio_runtime::{
+    Attacher, Runtime, SubmitMulti, SubmitMultiFactory, SubmitMultiStream, fd::PollFd,
+};
 use futures_util::{Stream, StreamExt};
 use pin_project_lite::pin_project;
 use socket2::{Domain, Protocol, SockAddr, Socket as Socket2, Type};
@@ -76,6 +77,17 @@ cfg_select! {
         #[path = "stub.rs"]
         mod sys;
     }
+}
+
+/// Data was received, so there should be a buffer.
+fn check_selected(len: usize, selected: bool) -> io::Result<()> {
+    if len > 0 && !selected {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!("Read {len} bytes, but no buffer was selected by kernel"),
+        ));
+    }
+    Ok(())
 }
 
 /// A socket handle together with the state that belongs to it.
@@ -324,11 +336,30 @@ impl Socket {
         unsafe { res.map_vec_advanced() }
     }
 
+    /// Receive from a stream. The result is `None` if EOF is reached.
     pub async fn recv_managed(
         &self,
         len: usize,
         flags: RecvFlags,
     ) -> io::Result<Option<BufferRef>> {
+        let (len, buf) = self.recv_managed_impl(len, flags).await?;
+        Ok(buf.filter(|_| len > 0))
+    }
+
+    /// Receive a datagram, which may be empty.
+    pub async fn recv_datagram_managed(
+        &self,
+        len: usize,
+        flags: RecvFlags,
+    ) -> io::Result<Option<BufferRef>> {
+        Ok(self.recv_managed_impl(len, flags).await?.1)
+    }
+
+    async fn recv_managed_impl(
+        &self,
+        len: usize,
+        flags: RecvFlags,
+    ) -> io::Result<(usize, Option<BufferRef>)> {
         let fd = self.to_shared_fd();
         let (res, extra) = Runtime::with_current(|rt| {
             let buffer_pool = rt.buffer_pool()?;
@@ -339,14 +370,38 @@ impl Socket {
 
         extra.update_socket_state(&*self.socket);
 
-        unsafe { res.take_buffer() }
+        let (len, op) = buf_try!(@try res);
+        let mut buf = op.take_buffer();
+        check_selected(len, buf.is_some())?;
+        if let Some(buf) = &mut buf {
+            unsafe { buf.advance_to(len) };
+        }
+        Ok((len, buf))
     }
 
+    /// Receive from a stream until EOF.
     pub fn recv_multi(
         &self,
         len: usize,
         flags: RecvFlags,
     ) -> impl Stream<Item = io::Result<BufferRef>> {
+        self.recv_multi_impl(len, flags)
+    }
+
+    /// Receive datagrams, which may be empty.
+    pub fn recv_datagram_multi(
+        &self,
+        len: usize,
+        flags: RecvFlags,
+    ) -> impl Stream<Item = io::Result<BufferRef>> {
+        self.recv_multi_impl(len, flags).keep_empty()
+    }
+
+    fn recv_multi_impl(
+        &self,
+        len: usize,
+        flags: RecvFlags,
+    ) -> SubmitMultiStream<impl SubmitMultiFactory<Buffer = BufferRef> + use<>> {
         let fd = self.to_shared_fd();
         let rt = Runtime::with_current(Runtime::submitter);
         SubmitMultiStream::new(move || {
@@ -414,6 +469,7 @@ impl Socket {
         unsafe { res.map_vec_advanced() }
     }
 
+    /// Receive a datagram, which may be empty.
     pub async fn recv_from_managed(
         &self,
         len: usize,
@@ -428,16 +484,11 @@ impl Socket {
         .await;
         extra.update_socket_state(&*self.socket);
         let (len, op) = buf_try!(@try inner);
-        // Kernel returns 0 for the operation, drop the buffer and return
-        // Ok(None)
-        if len == 0 {
+        let buffer = op.take_buffer();
+        check_selected(len, buffer.is_some())?;
+        // The length is 0 if the datagram is empty.
+        let Some((mut buf, addr)) = buffer else {
             return Ok(None);
-        }
-        let Some((mut buf, addr)) = op.take_buffer() else {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                format!("Read {len} bytes, but no buffer was selected by kernel"),
-            ));
         };
         unsafe { buf.advance_to(len) };
         Ok(Some((buf, addr)))
@@ -481,7 +532,19 @@ impl Socket {
         unsafe { res.map_vec_advanced() }
     }
 
+    /// Receive from a stream. The result is `None` if EOF is reached.
     pub async fn recv_msg_managed<C: IoBufMut>(
+        &self,
+        len: usize,
+        control: C,
+        flags: RecvFlags,
+    ) -> io::Result<Option<(BufferRef, C, Option<SockAddr>, ReturnFlags)>> {
+        let res = self.recv_msg_datagram_managed(len, control, flags).await?;
+        Ok(res.filter(|(buf, ..)| !buf.is_empty()))
+    }
+
+    /// Receive a datagram, which may be empty.
+    pub async fn recv_msg_datagram_managed<C: IoBufMut>(
         &self,
         len: usize,
         control: C,
@@ -496,16 +559,10 @@ impl Socket {
         .await;
         extra.update_socket_state(&*self.socket);
         let (len, op) = buf_try!(@try inner);
-        // Kernel returns 0 for the operation, drop the buffer and return
-        // Ok(None)
-        if len == 0 {
+        let buffer = op.take_buffer();
+        check_selected(len, buffer.is_some())?;
+        let Some(((mut buf, mut control), addr, control_len, flags)) = buffer else {
             return Ok(None);
-        }
-        let Some(((mut buf, mut control), addr, control_len, flags)) = op.take_buffer() else {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                format!("Read {len} bytes, but no buffer was selected by kernel"),
-            ));
         };
         unsafe { buf.advance_to(len) };
         unsafe { control.advance_to(control_len) };
