@@ -92,7 +92,8 @@ fn run_or_fail(test: fn()) {
         test();
         tx.send(()).ok();
     });
-    rx.recv_timeout(Duration::from_secs(5))
+    // Printing the backtrace of a panic takes several seconds with ASan.
+    rx.recv_timeout(Duration::from_secs(60))
         .expect("it never completes, or panics");
 }
 
