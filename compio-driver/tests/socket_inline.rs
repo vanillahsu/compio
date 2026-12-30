@@ -67,8 +67,12 @@ fn listen_and_close() {
     TcpStream::connect(addr).unwrap();
 
     run(&mut driver, CloseSocket::new(socket.into())).unwrap();
-    let err = TcpStream::connect(addr).unwrap_err();
-    assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
+    match TcpStream::connect(addr) {
+        // The kernel chose the same port for the client, so it has connected
+        // to itself, which needs a free port, too.
+        Ok(client) => assert_eq!(client.local_addr().unwrap(), addr),
+        Err(e) => assert_eq!(e.kind(), io::ErrorKind::ConnectionRefused),
+    }
 }
 
 #[test]

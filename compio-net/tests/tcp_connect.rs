@@ -157,15 +157,21 @@ async fn connect_invalid_dst() {
 /// that it is recognized as [`ErrorKind::ConnectionRefused`].
 #[compio_macros::test]
 async fn connect_refused() {
-    let addr = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    let err = loop {
+        let addr = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
 
-    let err = compio_runtime::time::timeout(Duration::from_secs(10), TcpStream::connect(addr))
-        .await
-        .expect("connecting to a closed port timed out")
-        .expect_err("connecting to a closed port must fail");
+        let res = compio_runtime::time::timeout(Duration::from_secs(10), TcpStream::connect(addr))
+            .await
+            .expect("connecting to a closed port timed out");
+        match res {
+            // The client got the same port and has connected to itself.
+            Ok(client) if client.local_addr().unwrap() == addr => {}
+            res => break res.expect_err("connecting to a closed port must fail"),
+        }
+    };
     assert_eq!(err.kind(), ErrorKind::ConnectionRefused, "{err:?}");
 }
 

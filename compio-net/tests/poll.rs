@@ -64,9 +64,14 @@ async fn poll_connect() {
 async fn poll_connect_refused() {
     let listener = std::net::TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
     let addr = SockAddr::from(listener.local_addr().unwrap());
-    drop(listener);
 
     let client = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+    // Take another port before this one is free. Otherwise the client may get
+    // it and connect to itself.
+    client
+        .bind(&SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0).into())
+        .unwrap();
+    drop(listener);
     let client = PollFd::new(client).unwrap();
     let err = compio_runtime::time::timeout(Duration::from_secs(10), client.connect(&addr))
         .await

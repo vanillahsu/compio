@@ -115,6 +115,7 @@ fn accept_shared() {
             let polling = runtime.driver_type().is_polling();
             let res = runtime.block_on(async {
                 let listener = TcpListener::from_std(listener).unwrap();
+                let mut taken = false;
                 barrier.wait();
                 barrier.wait();
                 timeout(Duration::from_millis(500), async {
@@ -123,6 +124,10 @@ fn accept_shared() {
                             // The other one has taken the fd, but not the
                             // client yet.
                             Err(_) if is_ready(&listener) => {}
+                            // It has taken the client after our `accept`
+                            // failed. There is no other client, so the next
+                            // `accept` should wait.
+                            Err(_) if polling && !taken => taken = true,
                             res => break res,
                         }
                     }

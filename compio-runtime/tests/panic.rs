@@ -70,7 +70,9 @@ struct Bomb(Arc<AtomicUsize>);
 impl Drop for Bomb {
     fn drop(&mut self) {
         self.0.fetch_add(1, Ordering::SeqCst);
-        panic!("the payload panics on drop");
+        // Unlike the message of `panic!`, this payload isn't allocated. It is
+        // leaked on purpose, which the address sanitizer would report.
+        std::panic::resume_unwind(Box::new(()));
     }
 }
 
