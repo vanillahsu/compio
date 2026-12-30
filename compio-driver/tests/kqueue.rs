@@ -1093,6 +1093,30 @@ fn few_spurious_wakeups_with_id() {
     }
 }
 
+/// The registration is also kept if the op waits without a try, so the next
+/// message wakes the driver.
+#[test]
+fn registered_with_id_if_drained() {
+    let mut driver = Proactor::new().unwrap();
+    for vectored in [false, true] {
+        let (a, mut b) = pair_with_id();
+        a.drained.set(true);
+        if vectored {
+            let bufs = [Vec::with_capacity(32), Vec::<u8>::with_capacity(32)];
+            let op = RecvVectored::new(a.clone(), bufs, RecvFlags::empty());
+            let key = submit(&mut driver, op);
+            b.write_all(&[0; 4]).unwrap();
+            assert_eq!(wait(&mut driver, key).unwrap(), 4);
+        } else {
+            let key = submit(&mut driver, recv(&a, 64));
+            b.write_all(&[0; 4]).unwrap();
+            assert_eq!(wait(&mut driver, key).unwrap(), 4);
+        }
+        let wakeups = wakeups_without_waiters(&mut driver, &mut b, 6);
+        assert!((1..=2).contains(&wakeups), "{vectored} {wakeups}");
+    }
+}
+
 /// The kernel doesn't change the mode of the registration, if it is used by an
 /// op without the id later.
 #[test]

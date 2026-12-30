@@ -2,7 +2,10 @@ use std::ffi::c_int;
 
 use io_uring::{opcode, types::Fd};
 
-use crate::{IourOpCode as OpCode, OpEntry, sys::op::*};
+use crate::{
+    IourOpCode as OpCode, OpEntry,
+    sys::{op::*, sys_slice::SysSlices},
+};
 
 unsafe impl OpCode for CreateSocket {
     type Control = ();
@@ -200,7 +203,7 @@ unsafe impl<T: IoBuf, S: AsFd> OpCode for SendTo<T, S> {
     type Control = SendMsgControl;
 
     unsafe fn init(&mut self, ctrl: &mut Self::Control) {
-        self.header.create_control(ctrl, [self.buffer.sys_slice()])
+        self.header.create_control(ctrl, smallvec::smallvec![self.buffer.sys_slice()])
     }
 
     fn create_entry(&mut self, control: &mut Self::Control) -> OpEntry {
@@ -220,7 +223,7 @@ unsafe impl<T: IoVectoredBuf, S: AsFd> OpCode for SendToVectored<T, S> {
 
     unsafe fn init(&mut self, ctrl: &mut Self::Control) {
         self.header
-            .create_control(ctrl, self.buffer.sys_slices::<Multi<_>>())
+            .create_control(ctrl, self.buffer.sys_slices::<SysSlices>())
     }
 
     fn create_entry(&mut self, control: &mut Self::Control) -> OpEntry {
@@ -301,7 +304,7 @@ impl<S: AsSocketState> RecvFromHeader<S> {
     pub fn create_control(
         &mut self,
         ctrl: &mut RecvMsgControl,
-        slices: impl Into<Multi<SysSlice>>,
+        slices: impl Into<SysSlices>,
     ) {
         ctrl.msg.msg_name = &raw mut self.addr as _;
         ctrl.msg.msg_namelen = self.addr.size_of() as _;
@@ -328,7 +331,7 @@ unsafe impl<T: IoBufMut, S: AsSocketState> OpCode for RecvFrom<T, S> {
 
     unsafe fn init(&mut self, ctrl: &mut Self::Control) {
         self.header
-            .create_control(ctrl, [self.buffer.sys_slice_mut()])
+            .create_control(ctrl, smallvec::smallvec![self.buffer.sys_slice_mut()])
     }
 
     fn create_entry(&mut self, control: &mut Self::Control) -> OpEntry {
@@ -354,7 +357,7 @@ unsafe impl<T: IoVectoredBufMut, S: AsSocketState> OpCode for RecvFromVectored<T
 
     unsafe fn init(&mut self, ctrl: &mut Self::Control) {
         self.header
-            .create_control(ctrl, self.buffer.sys_slices_mut::<Multi<_>>())
+            .create_control(ctrl, self.buffer.sys_slices_mut::<SysSlices>())
     }
 
     fn create_entry(&mut self, control: &mut Self::Control) -> OpEntry {

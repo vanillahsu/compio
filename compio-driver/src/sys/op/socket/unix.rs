@@ -12,7 +12,7 @@ use rustix::{
 
 use crate::sys::{
     op::*,
-    sys_slice::{MAX_IOV, limit_slices},
+    sys_slice::{MAX_IOV, SysSlices, limit_slices},
 };
 
 /// Limit the buffers of a stream socket. A datagram can't be split, so leave
@@ -370,14 +370,14 @@ impl<S> IntoInner for Accept<S> {
 pub struct RecvVectoredControl {
     pub(crate) msg: libc::msghdr,
     #[allow(dead_code)]
-    pub(crate) slices: Vec<SysSlice>,
+    pub(crate) slices: SysSlices,
 }
 
 impl Default for RecvVectoredControl {
     fn default() -> Self {
         Self {
             msg: unsafe { std::mem::zeroed() },
-            slices: Vec::new(),
+            slices: SysSlices::new(),
         }
     }
 }
@@ -394,14 +394,14 @@ impl<T: IoVectoredBufMut, S: AsFd> RecvVectored<T, S> {
 pub struct SendVectoredControl {
     pub(crate) msg: libc::msghdr,
     #[allow(dead_code)]
-    pub(crate) slices: Vec<SysSlice>,
+    pub(crate) slices: SysSlices,
 }
 
 impl Default for SendVectoredControl {
     fn default() -> Self {
         Self {
             msg: unsafe { std::mem::zeroed() },
-            slices: Vec::new(),
+            slices: SysSlices::new(),
         }
     }
 }
@@ -418,7 +418,7 @@ impl<T: IoVectoredBuf, S: AsFd> SendVectored<T, S> {
 pub struct SendMsgControl {
     pub(crate) msg: libc::msghdr,
     #[allow(dead_code)]
-    pub(crate) slices: Multi<SysSlice>,
+    pub(crate) slices: SysSlices,
 }
 
 impl<S: AsFd> SendToHeader<S> {
@@ -426,7 +426,7 @@ impl<S: AsFd> SendToHeader<S> {
     pub(crate) fn create_control(
         &mut self,
         ctrl: &mut SendMsgControl,
-        slices: impl Into<Multi<SysSlice>>,
+        slices: impl Into<SysSlices>,
     ) {
         ctrl.msg.msg_name = self.addr.as_ptr() as _;
         ctrl.msg.msg_namelen = self.addr.len();
@@ -440,7 +440,7 @@ impl Default for SendMsgControl {
     fn default() -> Self {
         Self {
             msg: unsafe { std::mem::zeroed() },
-            slices: Multi::new(),
+            slices: SysSlices::new(),
         }
     }
 }
@@ -504,14 +504,14 @@ pub(crate) fn msg_return_flags(flags: u32) -> ReturnFlags {
 pub struct RecvMsgControl {
     pub(crate) msg: libc::msghdr,
     #[allow(dead_code)]
-    pub(crate) slices: Multi<SysSlice>,
+    pub(crate) slices: SysSlices,
 }
 
 impl Default for RecvMsgControl {
     fn default() -> Self {
         Self {
             msg: unsafe { std::mem::zeroed() },
-            slices: Multi::new(),
+            slices: SysSlices::new(),
         }
     }
 }

@@ -165,6 +165,11 @@ where
         .collect()
 }
 
+/// The [`SysSlice`]s of a socket operation. A header and a body, or a few more
+/// buffers, don't need an allocation.
+#[cfg(unix)]
+pub(crate) type SysSlices = smallvec::SmallVec<[SysSlice; 4]>;
+
 pub fn io_slice(slices: &[SysSlice]) -> &[IoSlice<'_>] {
     // SAFETY: SysSlice is defined exactly the same as IoSlice
     unsafe { slice::from_raw_parts(slices.as_ptr().cast(), slices.len()) }

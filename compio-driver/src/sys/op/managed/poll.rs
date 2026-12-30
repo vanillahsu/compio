@@ -133,6 +133,11 @@ unsafe impl<C: IoBufMut, S: AsFd> OpCode for RecvMsgManaged<C, S> {
         self.op.pre_submit(control)
     }
 
+    #[cfg(kqueue)]
+    fn pre_submit_unpinned(&mut self) -> Option<io::Result<Decision>> {
+        self.op.pre_submit_unpinned()
+    }
+
     fn op_type(&mut self, control: &mut Self::Control) -> Option<OpType> {
         self.op.op_type(control)
     }
@@ -153,6 +158,8 @@ unsafe impl<C: IoBufMut, S: AsFd> OpCode for RecvMsgManaged<C, S> {
 
 unsafe impl<S: AsFd> OpCode for RecvMsgMulti<S> {
     type Control = RecvMsgControl;
+
+    // Don't forward `pre_submit_unpinned`, because `set_result` is needed.
 
     unsafe fn init(&mut self, ctrl: &mut Self::Control) {
         unsafe { self.op.init(ctrl) }

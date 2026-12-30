@@ -189,6 +189,17 @@ fn recv_waits_first(fd: &impl AsSocketState, flags: RecvFlags, capacity: usize) 
     flags.is_empty() && capacity > 0 && fd.recv_poll_first()
 }
 
+/// Try the operation before it is moved to its final address, with a control on
+/// the stack. The control may point to the operation, so it is not kept. The
+/// operation gets a new one if it has to wait.
+#[cfg(kqueue)]
+fn try_on_stack<O: OpCode>(op: &mut O) -> Option<io::Result<Decision>> {
+    let mut control = O::Control::default();
+    // SAFETY: The operation is borrowed until the control is dropped.
+    unsafe { op.init(&mut control) };
+    Some(op.pre_submit(&mut control))
+}
+
 /// The id of the socket to wait for. With flags, the socket may have data even
 /// if there is nothing to receive, such as `MSG_OOB`, so it should be always
 /// registered again.
@@ -331,6 +342,19 @@ impl<S: AsFd> RecvFromHeader<S> {
     }
 }
 
+impl<T: IoVectoredBufMut, S: AsSocketState> RecvVectored<T, S> {
+    /// Wait without a try if the socket is known to be empty.
+    fn wait_first(&mut self) -> Option<Decision> {
+        if !recv_waits_first(&self.fd, self.flags, self.buffer.total_capacity()) {
+            return None;
+        }
+        let decision = Decision::wait_for(self.fd.as_fd().as_raw_fd(), Readable);
+        #[cfg(kqueue)]
+        let decision = decision.with_owner(recv_owner(&self.fd, self.flags));
+        Some(decision)
+    }
+}
+
 unsafe impl<T: IoVectoredBufMut, S: AsSocketState> OpCode for RecvVectored<T, S> {
     type Control = RecvVectoredControl;
 
@@ -339,15 +363,23 @@ unsafe impl<T: IoVectoredBufMut, S: AsSocketState> OpCode for RecvVectored<T, S>
     }
 
     fn pre_submit(&mut self, control: &mut Self::Control) -> io::Result<Decision> {
+        if let Some(decision) = self.wait_first() {
+            return Ok(decision);
+        }
         let fd = self.fd.as_fd().as_raw_fd();
-        let decision = if recv_waits_first(&self.fd, self.flags, self.buffer.total_capacity()) {
-            Decision::wait_for(fd, Readable)
-        } else {
-            decide(fd, Readable, || self.call(control))?
-        };
+        let decision = decide(fd, Readable, || self.call(control))?;
         #[cfg(kqueue)]
         let decision = decision.with_owner(recv_owner(&self.fd, self.flags));
         Ok(decision)
+    }
+
+    #[cfg(kqueue)]
+    fn pre_submit_unpinned(&mut self) -> Option<io::Result<Decision>> {
+        // There is no need for a control to wait.
+        match self.wait_first() {
+            Some(decision) => Some(Ok(decision)),
+            None => try_on_stack(self),
+        }
     }
 
     fn op_type(&mut self, _: &mut Self::Control) -> Option<OpType> {
@@ -384,6 +416,14 @@ unsafe impl<T: IoVectoredBufMut, S: AsSocketState> OpCode for RecvVectored<T, S>
     }
 }
 
+impl<T: IoVectoredBuf, S: AsSocketState> SendVectored<T, S> {
+    /// Wait without a try if the socket is known to be full.
+    fn wait_first(&self) -> Option<Decision> {
+        (tracks_full(self.flags, self.buffer.total_len()) && self.fd.send_poll_first())
+            .then(|| Decision::wait_for(self.fd.as_fd().as_raw_fd(), Writable))
+    }
+}
+
 unsafe impl<T: IoVectoredBuf, S: AsSocketState> OpCode for SendVectored<T, S> {
     type Control = SendVectoredControl;
 
@@ -392,11 +432,20 @@ unsafe impl<T: IoVectoredBuf, S: AsSocketState> OpCode for SendVectored<T, S> {
     }
 
     fn pre_submit(&mut self, control: &mut Self::Control) -> io::Result<Decision> {
-        let fd = self.fd.as_fd().as_raw_fd();
-        if tracks_full(self.flags, self.buffer.total_len()) && self.fd.send_poll_first() {
-            return Ok(Decision::wait_for(fd, Writable));
+        if let Some(decision) = self.wait_first() {
+            return Ok(decision);
         }
+        let fd = self.fd.as_fd().as_raw_fd();
         decide(fd, Writable, || self.send(control))
+    }
+
+    #[cfg(kqueue)]
+    fn pre_submit_unpinned(&mut self) -> Option<io::Result<Decision>> {
+        // There is no need for a control to wait.
+        match self.wait_first() {
+            Some(decision) => Some(Ok(decision)),
+            None => try_on_stack(self),
+        }
     }
 
     fn op_type(&mut self, _: &mut Self::Control) -> Option<OpType> {
@@ -445,6 +494,11 @@ unsafe impl<T: IoVectoredBufMut, S: AsFd> OpCode for RecvFromVectored<T, S> {
         decide(self.header.fd(), Readable, || self.call(control))
     }
 
+    #[cfg(kqueue)]
+    fn pre_submit_unpinned(&mut self) -> Option<io::Result<Decision>> {
+        try_on_stack(self)
+    }
+
     fn op_type(&mut self, _: &mut Self::Control) -> Option<OpType> {
         Some(OpType::fd(self.header.fd.as_fd().as_raw_fd()))
     }
@@ -459,6 +513,11 @@ unsafe impl<T: IoBuf, S: AsFd> OpCode for SendTo<T, S> {
 
     fn pre_submit(&mut self, _: &mut Self::Control) -> io::Result<Decision> {
         decide(self.header.fd.as_fd().as_raw_fd(), Writable, || self.call())
+    }
+
+    #[cfg(kqueue)]
+    fn pre_submit_unpinned(&mut self) -> Option<io::Result<Decision>> {
+        Some(self.pre_submit(&mut ()))
     }
 
     fn op_type(&mut self, _: &mut Self::Control) -> Option<OpType> {
@@ -487,6 +546,11 @@ unsafe impl<T: IoVectoredBuf, S: AsFd> OpCode for SendToVectored<T, S> {
         })
     }
 
+    #[cfg(kqueue)]
+    fn pre_submit_unpinned(&mut self) -> Option<io::Result<Decision>> {
+        try_on_stack(self)
+    }
+
     fn op_type(&mut self, _: &mut Self::Control) -> Option<OpType> {
         Some(OpType::fd(self.header.fd.as_fd().as_raw_fd()))
     }
@@ -505,6 +569,11 @@ unsafe impl<T: IoVectoredBufMut, C: IoBufMut, S: AsFd> OpCode for RecvMsg<T, C, 
 
     fn pre_submit(&mut self, control: &mut Self::Control) -> io::Result<Decision> {
         decide(self.header.fd(), Readable, || self.call(control))
+    }
+
+    #[cfg(kqueue)]
+    fn pre_submit_unpinned(&mut self) -> Option<io::Result<Decision>> {
+        try_on_stack(self)
     }
 
     fn op_type(&mut self, _: &mut Self::Control) -> Option<OpType> {
@@ -534,6 +603,11 @@ unsafe impl<T: IoVectoredBuf, C: IoBuf, S: AsFd> OpCode for SendMsg<T, C, S> {
 
     fn pre_submit(&mut self, control: &mut Self::Control) -> io::Result<Decision> {
         decide(self.fd.as_fd().as_raw_fd(), Writable, || self.call(control))
+    }
+
+    #[cfg(kqueue)]
+    fn pre_submit_unpinned(&mut self) -> Option<io::Result<Decision>> {
+        try_on_stack(self)
     }
 
     fn op_type(&mut self, _: &mut Self::Control) -> Option<OpType> {

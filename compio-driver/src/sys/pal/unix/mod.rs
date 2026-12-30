@@ -6,6 +6,7 @@ use rustix::{
     fs::{AtFlags, CWD, Stat},
     io::Errno,
 };
+#[cfg(polling)]
 use smallvec::SmallVec;
 
 use crate::sys::prelude::*;
@@ -94,6 +95,7 @@ impl<T: AsSocketState> AsSocketState for crate::SharedFd<T> {
 pub mod reexport {}
 
 /// One item in local or more items on heap.
+#[cfg(polling)]
 pub type Multi<T> = SmallVec<[T; 1]>;
 
 /// The interest to poll a file descriptor.
