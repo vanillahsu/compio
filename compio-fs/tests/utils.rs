@@ -359,3 +359,43 @@ async fn symlink_dir_windows() {
 
     assert_eq!(from, to);
 }
+
+/// Some reads wait for the writer of a named pipe. They should not block the
+/// others.
+#[cfg(unix)]
+#[compio_macros::test]
+async fn read_beside_named_pipes() {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt, time::Duration};
+
+    let temp = tempfile::tempdir().unwrap();
+    let (pipe, file) = (temp.path().join("pipe"), temp.path().join("file"));
+    let path = CString::new(pipe.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    std::fs::write(&file, b"data").unwrap();
+
+    let mut waiting = futures_util::stream::FuturesUnordered::new();
+    for _ in 0..20 {
+        waiting.push(compio_fs::read(&pipe));
+    }
+    let read = async {
+        for _ in 0..50 {
+            assert_eq!(compio_fs::read(&file).await.unwrap(), b"data");
+        }
+    };
+    let read = std::pin::pin!(compio_runtime::time::timeout(Duration::from_secs(10), read));
+    let res = match futures_util::future::select(read, futures_util::StreamExt::next(&mut waiting))
+        .await
+    {
+        futures_util::future::Either::Left((res, _)) => res,
+        _ => panic!("the pipe has no writer"),
+    };
+    // Let the threads go on before the runtime is dropped.
+    drop(waiting);
+    let _writer = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&pipe)
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    res.unwrap();
+}

@@ -160,7 +160,7 @@ unsafe impl<S: AsFd> OpCode for ReadFile<S> {
     type Control = ();
 
     fn pre_submit(&mut self, _: &mut Self::Control) -> io::Result<Decision> {
-        Ok(Decision::Blocking)
+        Ok(Decision::blocking_read())
     }
 
     fn operate(&mut self, _: &mut Self::Control) -> Poll<io::Result<usize>> {
@@ -172,7 +172,7 @@ unsafe impl<T: IoBuf, S: AsFd> OpCode for WriteFile<T, S> {
     type Control = ();
 
     fn pre_submit(&mut self, _: &mut Self::Control) -> io::Result<Decision> {
-        Ok(Decision::Blocking)
+        Ok(Decision::blocking_write())
     }
 
     fn operate(&mut self, _: &mut Self::Control) -> Poll<io::Result<usize>> {

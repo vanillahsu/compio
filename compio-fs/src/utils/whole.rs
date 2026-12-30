@@ -29,8 +29,7 @@ const MAX_READ: usize = 1 << 20;
 /// in the thread pool, but a single one of 1 MiB isn't.
 ///
 /// Many small writes at the same time finish earlier here, but may take more
-/// CPU time in total than with the AIO of FreeBSD: 39-60% more for 32 writes of
-/// 4 KiB to ZFS.
+/// CPU time in total than with the AIO of FreeBSD.
 const MAX_WRITE: usize = 512 << 10;
 
 /// Tells the job to stop when the future is dropped. Otherwise a write which is

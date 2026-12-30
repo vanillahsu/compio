@@ -20,6 +20,11 @@ use crate::{
     panic::catch_unwind_io,
 };
 
+#[cfg(polling)]
+mod file;
+#[cfg(polling)]
+pub(crate) use file::FileAccess;
+
 /// It runs the task, or only reports the error if there's no worker for it.
 type Job = Box<dyn FnOnce(Result<(), &io::Error>) + Send>;
 
@@ -321,13 +326,17 @@ impl<C: Callback> AsyncifyPool<C> {
     }
 
     fn queue(&self, job: Job) {
-        assert!(
-            self.workers.limit > 0,
-            "the thread pool is needed but no worker thread is running"
-        );
-        self.sender.send(job).expect("the pool owns a receiver");
-        self.workers.grow();
+        queue_job(&self.sender, &self.workers, job);
     }
+}
+
+fn queue_job(sender: &Sender<Job>, workers: &Arc<Workers>, job: Job) {
+    assert!(
+        workers.limit > 0,
+        "the thread pool is needed but no worker thread is running"
+    );
+    sender.send(job).expect("the pool owns a receiver");
+    workers.grow();
 }
 
 type Completion = (FrozenKey, io::Result<usize>);
@@ -336,6 +345,9 @@ pub(crate) struct CompletionQueue {
     sender: Option<Sender<thread::Result<Completion>>>,
     receiver: Receiver<thread::Result<Completion>>,
     waker: Waker,
+    /// Created for the first file.
+    #[cfg(polling)]
+    files: std::cell::OnceCell<Option<file::FileQueues>>,
 }
 
 impl Callback for CompletionQueue {
@@ -362,6 +374,8 @@ impl AsyncifyPool<CompletionQueue> {
             sender: Some(sender),
             receiver,
             waker,
+            #[cfg(polling)]
+            files: std::cell::OnceCell::new(),
         })
     }
 
@@ -387,17 +401,45 @@ impl AsyncifyPool<CompletionQueue> {
         key: ErasedKey,
         operate: impl FnOnce(&mut RawOp<dyn Carry>) -> io::Result<usize> + Send + 'static,
     ) {
+        self.queue(Box::new(self.job(key, operate)));
+    }
+
+    /// The same as [`AsyncifyPool::submit`] for an operation which reads or
+    /// writes a whole file.
+    #[cfg(polling)]
+    pub(crate) fn submit_file(
+        &self,
+        access: FileAccess,
+        key: ErasedKey,
+        operate: impl FnOnce(&mut RawOp<dyn Carry>) -> io::Result<usize> + Send + 'static,
+    ) {
+        let files = self
+            .callback
+            .files
+            .get_or_init(|| file::FileQueues::new(&self.sender, &self.workers));
+        match files {
+            Some(files) => files.submit(access, self.job(key, operate)),
+            None => self.submit(key, operate),
+        }
+    }
+
+    /// The returned job never panics.
+    fn job(
+        &self,
+        key: ErasedKey,
+        operate: impl FnOnce(&mut RawOp<dyn Carry>) -> io::Result<usize> + Send + 'static,
+    ) -> impl FnOnce(Result<(), &io::Error>) + Send + 'static {
         // SAFETY: Only the worker accesses the operation until completion. Keep
         // the key frozen even if the driver disconnects during the send.
         let mut key = unsafe { key.freeze() };
         let ((), callback) = self.callback.prepare::<Completion>();
-        self.queue(Box::new(move |worker| {
+        move |worker| {
             let result = match worker {
                 Ok(()) => catch_unwind_io(AssertUnwindSafe(|| operate(key.as_mut()))),
                 Err(e) => Err(no_worker(e)),
             };
             complete(callback, Ok((key, result)));
-        }));
+        }
     }
 
     pub(crate) fn has_completed(&self) -> bool {

@@ -1,5 +1,5 @@
 pub use self::OpCode as PollOpCode;
-use crate::sys::prelude::*;
+use crate::{asyncify::FileAccess, key::RawOp, sys::prelude::*};
 
 /// Represents the filter type of kqueue. `polling` crate doesn't expose such
 /// API, and we need to know about it when `cancel` is called.
@@ -11,6 +11,11 @@ pub enum OpType {
     #[cfg(aio)]
     Aio(NonNull<libc::aiocb>),
 }
+
+/// Used by [`Decision::BlockingFile`].
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct FileJob(pub(crate) FileAccess);
 
 /// Result of [`OpCode::pre_submit`].
 #[derive(Debug)]
@@ -27,9 +32,30 @@ pub enum Decision {
     TryInOrder(WaitArg),
     /// Blocking operation, needs to be spawned in another thread
     Blocking,
+    /// The same as [`Decision::Blocking`], but it reads or writes a whole file.
+    #[doc(hidden)]
+    BlockingFile(FileJob),
     /// AIO operation, needs to be spawned to the kernel.
     #[cfg(aio)]
     Aio(AioArg),
+}
+
+impl Decision {
+    pub(crate) fn blocking_read() -> Self {
+        Self::BlockingFile(FileJob(FileAccess::Read))
+    }
+
+    pub(crate) fn blocking_write() -> Self {
+        Self::BlockingFile(FileJob(FileAccess::Write))
+    }
+}
+
+/// Perform an operation in the thread pool.
+pub(super) fn operate_blocking(op: &mut RawOp<dyn crate::Carry>) -> io::Result<usize> {
+    match op.carrier.operate() {
+        Poll::Pending => unreachable!("this operation is not non-blocking"),
+        Poll::Ready(res) => res,
+    }
 }
 
 /// Meta of polling operations.

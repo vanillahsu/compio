@@ -680,6 +680,10 @@ impl Driver {
                 self.push_blocking(key);
                 Poll::Pending
             }
+            Decision::BlockingFile(FileJob(access)) => {
+                self.pool.submit_file(access, key, operate_blocking);
+                Poll::Pending
+            }
             #[cfg(aio)]
             Decision::Aio(AioArg { mut aiocbp, submit }) => {
                 let aiocb = unsafe { aiocbp.as_mut() };
@@ -712,10 +716,7 @@ impl Driver {
     }
 
     fn push_blocking(&mut self, key: ErasedKey) {
-        self.pool.submit(key, |op| match op.carrier.operate() {
-            Poll::Pending => unreachable!("this operation is not non-blocking"),
-            Poll::Ready(res) => res,
-        });
+        self.pool.submit(key, operate_blocking);
     }
 
     /// Whether there is something to do in the next poll without waiting.
