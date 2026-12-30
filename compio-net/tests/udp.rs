@@ -1,5 +1,5 @@
 use compio_io::ancillary::{AncillaryBuf, ReturnFlags};
-use compio_net::{UdpSocket, gro_segment_size};
+use compio_net::{UdpSocket, UdpSocketBuilder, gro_segment_size};
 
 #[compio_macros::test]
 async fn connect() {
@@ -362,5 +362,57 @@ async fn recv_from_empty_buffer() {
     }
     if let Ok(res) = timeout(SHORT, rx.recv_msg(buffer(), AncillaryBuf::<64>::new())).await {
         res.0.unwrap_err();
+    }
+}
+
+#[compio_macros::test]
+async fn options_before_bind() {
+    let addr = "127.0.0.1:0".parse().unwrap();
+    let builder = UdpSocketBuilder::new_v4().await.unwrap();
+    assert!(!builder.reuseaddr().unwrap());
+    builder.set_reuseaddr(true).unwrap();
+    assert!(builder.reuseaddr().unwrap());
+    let a = builder.bind(addr).await.unwrap();
+    let b = UdpSocket::bind(addr).await.unwrap();
+    let to = b.local_addr().unwrap();
+    a.send_to("hello", to).await.unwrap();
+    let ((_, from), buf) = b.recv_from(Vec::with_capacity(8)).await.unwrap();
+    assert_eq!(
+        (from, buf.as_slice()),
+        (a.local_addr().unwrap(), &b"hello"[..])
+    );
+    // The port is in use.
+    let builder = UdpSocketBuilder::new_v4().await.unwrap();
+    assert!(builder.bind(to).await.is_err());
+}
+
+/// The datagrams should be distributed among the sockets.
+#[cfg(target_os = "freebsd")]
+#[compio_macros::test]
+async fn reuseport_lb() {
+    use std::time::Duration;
+
+    use compio_runtime::time::timeout;
+
+    let mut addr = "127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap();
+    let mut sockets = Vec::new();
+    for _ in 0..2 {
+        let builder = UdpSocketBuilder::new_v4().await.unwrap();
+        assert!(!builder.reuseport_lb().unwrap());
+        builder.set_reuseport_lb(true).unwrap();
+        assert!(builder.reuseport_lb().unwrap());
+        let socket = builder.bind(addr).await.unwrap();
+        addr = socket.local_addr().unwrap();
+        sockets.push(socket);
+    }
+    for _ in 0..64 {
+        let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        client.send_to(b"x", addr).unwrap();
+    }
+    for socket in &sockets {
+        timeout(Duration::from_secs(5), socket.recv(Vec::with_capacity(8)))
+            .await
+            .expect("no datagram for the socket")
+            .unwrap();
     }
 }

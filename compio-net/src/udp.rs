@@ -12,7 +12,7 @@ use compio_driver::{
 use compio_io::ancillary::ReturnFlags;
 use compio_runtime::Runtime;
 use futures_util::Stream;
-use socket2::{Protocol, SockAddr, Socket as Socket2, Type};
+use socket2::{Domain, Protocol, SockAddr, Socket as Socket2, Type};
 
 use crate::{MSG_NOSIGNAL, Socket, SocketWithState, ToSocketAddrsAsync};
 
@@ -111,6 +111,8 @@ pub struct UdpSocket {
 
 impl UdpSocket {
     /// Creates a new UDP socket and attempt to bind it to the addr provided.
+    ///
+    /// Use [`UdpSocketBuilder`] to set options before binding.
     pub async fn bind(addr: impl ToSocketAddrsAsync) -> io::Result<Self> {
         super::each_addr(addr, async |addr| {
             let addr = SockAddr::from(addr);
@@ -840,3 +842,109 @@ impl UdpSocket {
 }
 
 impl_raw_fd!(UdpSocket, SocketWithState, inner, socket);
+
+/// A UDP socket that has not yet been bound, to set the options which only work
+/// before binding.
+///
+/// # Examples
+/// ```
+/// use compio_net::UdpSocketBuilder;
+///
+/// # compio_runtime::Runtime::new().unwrap().block_on(async {
+/// let builder = UdpSocketBuilder::new_v4().await.unwrap();
+/// builder.set_reuseaddr(true).unwrap();
+/// let socket = builder.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+/// # drop(socket);
+/// # });
+/// ```
+#[derive(Debug)]
+pub struct UdpSocketBuilder {
+    inner: Socket,
+}
+
+impl UdpSocketBuilder {
+    /// Creates a new socket configured for IPv4.
+    pub async fn new_v4() -> io::Result<Self> {
+        Self::new(Domain::IPV4).await
+    }
+
+    /// Creates a new socket configured for IPv6.
+    pub async fn new_v6() -> io::Result<Self> {
+        Self::new(Domain::IPV6).await
+    }
+
+    async fn new(domain: Domain) -> io::Result<Self> {
+        let inner = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP)).await?;
+        Ok(Self { inner })
+    }
+
+    /// Allows the socket to bind to an in-use address.
+    pub fn set_reuseaddr(&self, reuseaddr: bool) -> io::Result<()> {
+        self.inner.socket.set_reuse_address(reuseaddr)
+    }
+
+    /// Retrieves the value set for `SO_REUSEADDR` on this socket.
+    pub fn reuseaddr(&self) -> io::Result<bool> {
+        self.inner.socket.reuse_address()
+    }
+
+    /// Allows the socket to bind to an in-use port. Only available for
+    /// supported unix systems.
+    ///
+    /// Linux distributes the datagrams among the sockets of the same port, but
+    /// others such as FreeBSD and macOS don't: one of them may receive all
+    /// datagrams.
+    #[cfg_attr(
+        target_os = "freebsd",
+        doc = "Use [`set_reuseport_lb`](Self::set_reuseport_lb) for that."
+    )]
+    #[cfg_attr(
+        not(target_os = "freebsd"),
+        doc = "Use `set_reuseport_lb` for that on FreeBSD."
+    )]
+    #[cfg(all(
+        unix,
+        not(target_os = "solaris"),
+        not(target_os = "illumos"),
+        not(target_os = "cygwin"),
+    ))]
+    pub fn set_reuseport(&self, reuseport: bool) -> io::Result<()> {
+        self.inner.socket.set_reuse_port(reuseport)
+    }
+
+    /// Retrieves the value set for `SO_REUSEPORT` on this socket. Only
+    /// available for supported unix systems.
+    #[cfg(all(
+        unix,
+        not(target_os = "solaris"),
+        not(target_os = "illumos"),
+        not(target_os = "cygwin"),
+    ))]
+    pub fn reuseport(&self) -> io::Result<bool> {
+        self.inner.socket.reuse_port()
+    }
+
+    /// Allows the socket to bind to an in-use port, and distributes the
+    /// incoming datagrams among the sockets of the port.
+    ///
+    /// It is useful to serve a port in multiple threads. The datagrams of the
+    /// same source and destination always go to the same socket, unless
+    /// sockets are added or closed. All sockets of the port should set this
+    /// option before binding, and there can be 256 of them at most.
+    #[cfg(target_os = "freebsd")]
+    pub fn set_reuseport_lb(&self, reuseport: bool) -> io::Result<()> {
+        self.inner.socket.set_reuse_port_lb(reuseport)
+    }
+
+    /// Retrieves the value set for `SO_REUSEPORT_LB` on this socket.
+    #[cfg(target_os = "freebsd")]
+    pub fn reuseport_lb(&self) -> io::Result<bool> {
+        self.inner.socket.reuse_port_lb()
+    }
+
+    /// Binds the socket to the given address.
+    pub async fn bind(self, addr: SocketAddr) -> io::Result<UdpSocket> {
+        self.inner.bind(&addr.into()).await?;
+        Ok(UdpSocket { inner: self.inner })
+    }
+}
