@@ -1,4 +1,5 @@
 use std::{
+    cell::RefCell,
     collections::VecDeque,
     io,
     os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd},
@@ -7,7 +8,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rustix::fs::{FileType, fstat};
+use rustix::{
+    fs::{FileType, fstat},
+    io::{FdFlags, fcntl_setfd},
+};
 
 use super::{InlineBudget, catch_submit, op::*};
 use crate::{
@@ -84,13 +88,44 @@ fn filter_of(interest: Interest) -> i16 {
     }
 }
 
+thread_local! {
+    /// The kqueue of [`write_space`]. It is closed with the driver.
+    ///
+    /// Like the driver, it can't be used in a forked child.
+    static PROBE: RefCell<Option<OwnedFd>> = const { RefCell::new(None) };
+}
+
 /// The space reported by `EVFILT_WRITE`, or 0 if the fd is not writable now.
 pub(crate) fn write_space(fd: BorrowedFd<'_>) -> io::Result<usize> {
-    // Don't touch the registration in the kqueue of the driver.
+    PROBE
+        .try_with(|probe| {
+            let mut probe = probe.borrow_mut();
+            // Don't touch the registration in the kqueue of the driver.
+            let kq = match &*probe {
+                Some(kq) => kq,
+                None => probe.insert(new_kqueue()?),
+            };
+            let res = probe_space(kq.as_fd(), fd);
+            if res.is_err() {
+                // Don't leave a registration in it.
+                *probe = None;
+            }
+            res
+        })
+        .map_err(io::Error::other)?
+}
+
+fn new_kqueue() -> io::Result<OwnedFd> {
     let kq = syscall!(libc::kqueue())? as RawFd;
     // SAFETY: it is just created.
     let kq = unsafe { OwnedFd::from_raw_fd(kq) };
-    let change = make_kevent(
+    fcntl_setfd(&kq, FdFlags::CLOEXEC)?;
+    Ok(kq)
+}
+
+/// `kq` has no registration before and after this.
+fn probe_space(kq: BorrowedFd<'_>, fd: BorrowedFd<'_>) -> io::Result<usize> {
+    let mut change = make_kevent(
         fd.as_raw_fd() as _,
         libc::EVFILT_WRITE,
         libc::EV_ADD | libc::EV_ONESHOT,
@@ -111,8 +146,19 @@ pub(crate) fn write_space(fd: BorrowedFd<'_>) -> io::Result<usize> {
         &timeout
     ))?;
     if len == 0 {
+        // It would be reported for another fd later.
+        change.flags = libc::EV_DELETE;
+        syscall!(libc::kevent(
+            kq.as_raw_fd(),
+            &change,
+            1,
+            std::ptr::null_mut(),
+            0,
+            &timeout
+        ))?;
         return Ok(0);
     }
+    debug_assert!({ ev.ident } == { change.ident });
     if ev.flags & libc::EV_ERROR != 0 && ev.data != libc::EPIPE as _ {
         return Err(io::Error::from_raw_os_error(ev.data as _));
     }
@@ -1104,6 +1150,7 @@ impl Drop for Driver {
         #[cfg(aio)]
         self.drain_aio_for_drop(deadline);
         self.pool.drain_for_drop(deadline);
+        PROBE.try_with(RefCell::take).ok();
     }
 }
 
@@ -1164,5 +1211,57 @@ impl Wake for Notify {
         if !self.awake.wake() {
             self.trigger();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        io::{Read, Write},
+        os::unix::net::UnixStream,
+    };
+
+    use super::*;
+
+    fn fill(mut s: &UnixStream) -> usize {
+        s.set_nonblocking(true).unwrap();
+        let mut len = 0;
+        while let Ok(n) = s.write(&[0; 512]) {
+            len += n;
+        }
+        s.set_nonblocking(false).unwrap();
+        len
+    }
+
+    /// The answer is never about the fd of an earlier call.
+    #[test]
+    fn write_space_of_each_fd() {
+        let (a, mut a_peer) = UnixStream::pair().unwrap();
+        let (b, _b_peer) = UnixStream::pair().unwrap();
+        assert!(write_space(a.as_fd()).unwrap() > 0);
+        let len = fill(&a);
+        fill(&b);
+        assert_eq!(write_space(a.as_fd()).unwrap(), 0);
+
+        // Now `a` is writable, but `b` isn't.
+        a_peer.read_exact(&mut vec![0; len]).unwrap();
+        assert_eq!(write_space(b.as_fd()).unwrap(), 0);
+        assert!(write_space(a.as_fd()).unwrap() > 0);
+
+        drop(a_peer);
+        assert_eq!(write_space(a.as_fd()).unwrap(), usize::MAX);
+        assert_eq!(write_space(b.as_fd()).unwrap(), 0);
+    }
+
+    #[test]
+    fn probe_is_closed_with_driver() {
+        let driver = crate::Proactor::new().unwrap();
+        let (a, _b) = UnixStream::pair().unwrap();
+        write_space(a.as_fd()).unwrap();
+        let kq = PROBE.with_borrow(|kq| kq.as_ref().unwrap().as_raw_fd());
+        write_space(a.as_fd()).unwrap();
+        assert_eq!(PROBE.with_borrow(|p| p.as_ref().unwrap().as_raw_fd()), kq);
+        drop(driver);
+        assert!(PROBE.with_borrow(Option::is_none));
     }
 }
