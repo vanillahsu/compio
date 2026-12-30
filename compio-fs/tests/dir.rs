@@ -19,6 +19,18 @@ async fn read_file() {
 }
 
 #[compio_macros::test]
+async fn write_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = Dir::open(temp.path()).await.unwrap();
+    for len in [3, 524_289, (1 << 20) + 1, 0] {
+        dir.write("file", vec![1; len]).await.unwrap();
+        assert!(dir.read("file").await.unwrap() == vec![1; len]);
+        assert!(std::fs::read(temp.path().join("file")).unwrap() == vec![1; len]);
+    }
+    dir.read("missing").await.unwrap_err();
+}
+
+#[compio_macros::test]
 async fn rename() {
     let dir = Dir::open(".").await.unwrap();
     dir.create_dir("test").await.unwrap();

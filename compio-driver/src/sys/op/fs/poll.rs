@@ -156,6 +156,30 @@ unsafe impl<S: AsFd, T: IoBufMut> OpCode for FGetXattr<S, T> {
     }
 }
 
+unsafe impl<S: AsFd> OpCode for ReadFile<S> {
+    type Control = ();
+
+    fn pre_submit(&mut self, _: &mut Self::Control) -> io::Result<Decision> {
+        Ok(Decision::Blocking)
+    }
+
+    fn operate(&mut self, _: &mut Self::Control) -> Poll<io::Result<usize>> {
+        Poll::Ready(self.call())
+    }
+}
+
+unsafe impl<T: IoBuf, S: AsFd> OpCode for WriteFile<T, S> {
+    type Control = ();
+
+    fn pre_submit(&mut self, _: &mut Self::Control) -> io::Result<Decision> {
+        Ok(Decision::Blocking)
+    }
+
+    fn operate(&mut self, _: &mut Self::Control) -> Poll<io::Result<usize>> {
+        Poll::Ready(self.call())
+    }
+}
+
 unsafe impl<S: AsFd> OpCode for TruncateFile<S> {
     type Control = ();
 

@@ -6,6 +6,9 @@ mod sys;
 #[path = "windows.rs"]
 mod sys;
 
+#[cfg(unix)]
+pub(crate) mod whole;
+
 use std::{io, path::Path};
 
 use compio_buf::{BufResult, IoBuf, buf_try};
@@ -67,13 +70,24 @@ pub async fn hard_link(original: impl AsRef<Path>, link: impl AsRef<Path>) -> io
 ///
 /// This function will create a file if it does not exist,
 /// and will entirely replace its contents if it does.
+///
+/// If the returned future is dropped, the file may be left empty or incomplete,
+/// and a write which is running already still takes effect.
 pub async fn write<P: AsRef<Path>, B: IoBuf>(path: P, buf: B) -> BufResult<(), B> {
+    #[cfg(unix)]
+    if whole::is_supported() {
+        return whole::write(compio_driver::op::CurrentDir, path.as_ref(), buf).await;
+    }
     let (mut file, buf) = buf_try!(File::create(path).await, buf);
     file.write_all_at(buf, 0).await
 }
 
 /// Read the entire contents of a file into a bytes vector.
 pub async fn read<P: AsRef<Path>>(path: P) -> io::Result<Vec<u8>> {
+    #[cfg(unix)]
+    if whole::is_supported() {
+        return whole::read(compio_driver::op::CurrentDir, path.as_ref()).await;
+    }
     let file = File::open(path).await?;
     let mut buffer = Vec::new();
     if let Ok(metadata) = file.metadata().await

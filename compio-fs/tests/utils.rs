@@ -15,11 +15,165 @@ async fn path_read_write() {
 async fn read_sizes() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("file");
-    for size in [0, 1, 32, 8191, 8192, 8193, 1_000_000] {
+    for size in [
+        0,
+        1,
+        32,
+        8191,
+        8192,
+        8193,
+        1 << 20,
+        (1 << 20) + 1,
+        3_000_000,
+    ] {
         let data: Vec<u8> = (0..size as u32).map(|i| i as u8).collect();
         std::fs::write(&path, &data).unwrap();
         assert!(compio_fs::read(&path).await.unwrap() == data);
     }
+}
+
+#[compio_macros::test]
+async fn write_sizes() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("file");
+    // The last one should replace all of the larger one.
+    for size in [0, 1, 65536, 524_288, 524_289, 3_000_000, 5] {
+        let data: Vec<u8> = (0..size as u32).map(|i| i as u8).collect();
+        let (_, data) = compio_fs::write(&path, data).await.unwrap();
+        assert_eq!(data.len(), size);
+        assert!(std::fs::read(&path).unwrap() == data);
+    }
+}
+
+#[compio_macros::test]
+async fn read_write_errors() {
+    let temp = tempfile::tempdir().unwrap();
+    let missing = temp.path().join("missing").join("file");
+    let err = compio_fs::read(&missing).await.unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    compio_fs::read(temp.path()).await.unwrap_err();
+
+    let compio_buf::BufResult(res, buf) = compio_fs::write(&missing, vec![1, 2, 3]).await;
+    assert_eq!(res.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    assert_eq!(buf, [1, 2, 3]);
+    #[cfg(unix)]
+    {
+        let compio_buf::BufResult(res, buf) = compio_fs::write("a\0b", vec![4]).await;
+        assert_eq!(res.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(buf, [4]);
+        let err = compio_fs::read("a\0b").await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+}
+
+/// The buffer is always dropped in the thread of the runtime.
+#[compio_macros::test]
+async fn write_buffer_of_thread() {
+    use std::{
+        cell::Cell,
+        future::{Future, poll_fn},
+        pin::pin,
+        rc::Rc,
+        task::Poll,
+        thread::ThreadId,
+    };
+
+    struct Buf(Vec<u8>, ThreadId, Rc<Cell<usize>>);
+
+    impl compio_buf::IoBuf for Buf {
+        fn as_init(&self) -> &[u8] {
+            &self.0
+        }
+    }
+
+    impl Drop for Buf {
+        fn drop(&mut self) {
+            assert_eq!(std::thread::current().id(), self.1);
+            self.2.set(self.2.get() + 1);
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("file");
+    let dropped = Rc::new(Cell::new(0));
+    let buf = || Buf(vec![7; 100], std::thread::current().id(), dropped.clone());
+    drop(compio_fs::write(&path, buf()).await.unwrap());
+    assert_eq!(dropped.get(), 1);
+    assert_eq!(std::fs::read(&path).unwrap(), [7; 100]);
+
+    // Give up while the job may be running.
+    for _ in 0..50 {
+        let mut write = pin!(compio_fs::write(&path, buf()));
+        poll_fn(|cx| {
+            let _ = write.as_mut().poll(cx);
+            Poll::Ready(())
+        })
+        .await;
+    }
+    for _ in 0..500 {
+        if dropped.get() == 51 {
+            return;
+        }
+        compio_runtime::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("only {} buffers are dropped", dropped.get());
+}
+
+/// The buffer comes back if the operation is cancelled.
+#[compio_macros::test]
+async fn write_cancelled() {
+    use compio_runtime::{CancelToken, FutureExt};
+
+    let temp = tempfile::tempdir().unwrap();
+    let token = CancelToken::new();
+    token.clone().cancel();
+    let path = temp.path().join("file");
+    let compio_buf::BufResult(res, buf) = compio_fs::write(&path, vec![1, 2])
+        .with_cancel(token.clone())
+        .await;
+    assert_eq!(buf, [1, 2]);
+    if res.is_ok() {
+        assert_eq!(std::fs::read(&path).unwrap(), [1, 2]);
+    }
+    let _ = compio_fs::read(&path).with_cancel(token).await;
+}
+
+/// A write which is given up shouldn't replace the data of a later one.
+#[compio_macros::test]
+async fn write_after_dropped() {
+    use std::{
+        future::{Future, poll_fn},
+        task::Poll,
+        time::Duration,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("file");
+    let mut replaced = 0;
+    for _ in 0..200 {
+        {
+            let mut write = std::pin::pin!(compio_fs::write(&path, vec![1; 65536]));
+            poll_fn(|cx| {
+                let _ = write.as_mut().poll(cx);
+                Poll::Ready(())
+            })
+            .await;
+        }
+        compio_fs::write(&path, vec![2; 100]).await.unwrap();
+        compio_runtime::time::sleep(Duration::from_millis(1)).await;
+        replaced += usize::from(std::fs::read(&path).unwrap() != [2; 100]);
+    }
+    // It can't be stopped if it is running already.
+    assert!(replaced < 20, "{replaced} of 200 are replaced");
+}
+
+/// A file which isn't a regular one may block.
+#[cfg(unix)]
+#[compio_macros::test]
+async fn read_not_regular() {
+    let data = compio_fs::read("/dev/null").await.unwrap();
+    assert!(data.is_empty());
+    compio_fs::write("/dev/null", b"bytes").await.unwrap();
 }
 
 /// The size of these files is reported as zero.

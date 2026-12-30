@@ -189,6 +189,10 @@ impl Dir {
 
     /// Read the entire contents of a file into a bytes vector.
     pub async fn read(&self, path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
+        #[cfg(unix)]
+        if crate::whole::is_supported() {
+            return crate::whole::read(self.inner.shared_fd(), path.as_ref()).await;
+        }
         let file = self.open_file(path).await?;
         let BufResult(res, buf) = file.read_to_end_at(Vec::new(), 0).await;
         res?;
@@ -196,7 +200,14 @@ impl Dir {
     }
 
     /// Write a buffer as the entire contents of a file.
+    ///
+    /// See [`write`](crate::write) for what happens if the returned future is
+    /// dropped.
     pub async fn write<B: IoBuf>(&self, path: impl AsRef<Path>, buf: B) -> BufResult<(), B> {
+        #[cfg(unix)]
+        if crate::whole::is_supported() {
+            return crate::whole::write(self.inner.shared_fd(), path.as_ref(), buf).await;
+        }
         let (mut file, buf) = buf_try!(self.create_file(path).await, buf);
         file.write_all_at(buf, 0).await
     }

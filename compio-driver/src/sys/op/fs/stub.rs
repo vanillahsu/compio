@@ -43,6 +43,14 @@ impl<S: AsFd, T: IoBufMut> OpCode for FGetXattr<S, T> {
     type Control = ();
 }
 
+impl<S: AsFd> OpCode for ReadFile<S> {
+    type Control = ();
+}
+
+impl<T: IoBuf, S: AsFd> OpCode for WriteFile<T, S> {
+    type Control = ();
+}
+
 impl<S: AsFd> OpCode for TruncateFile<S> {
     type Control = ();
 }

@@ -1,5 +1,10 @@
 //! OpCodes shared by both iour & polling driver
 
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
 use rustix::fs::*;
 
 use crate::op::*;
@@ -43,6 +48,172 @@ impl<S: AsFd> IntoInner for OpenFile<S> {
 
     fn into_inner(self) -> Self::Inner {
         self.opened_fd.expect("file not opened")
+    }
+}
+
+/// Returns an error if nobody waits for the operation any more.
+fn check_abandoned(abandoned: &AtomicBool) -> io::Result<()> {
+    if abandoned.load(Ordering::Acquire) {
+        return Err(io::Error::from_raw_os_error(libc::ECANCELED));
+    }
+    Ok(())
+}
+
+/// Open a file, and read all of it if it is a regular file of at most `max_len`
+/// bytes. If it isn't, the opened file is returned instead.
+///
+/// It always runs in the thread pool. It stops before the next step after
+/// `abandoned` is set.
+pub struct ReadFile<S: AsFd> {
+    pub(crate) dirfd: S,
+    pub(crate) path: CString,
+    pub(crate) max_len: usize,
+    pub(crate) abandoned: Arc<AtomicBool>,
+    pub(crate) buffer: Vec<u8>,
+    pub(crate) file: Option<OwnedFd>,
+}
+
+impl<S: AsFd> ReadFile<S> {
+    /// Create [`ReadFile`].
+    pub fn new(dirfd: S, path: CString, max_len: usize, abandoned: Arc<AtomicBool>) -> Self {
+        Self {
+            dirfd,
+            path,
+            max_len,
+            abandoned,
+            buffer: Vec::new(),
+            file: None,
+        }
+    }
+
+    pub(crate) fn call(&mut self) -> io::Result<usize> {
+        check_abandoned(&self.abandoned)?;
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC;
+        let fd = openat(self.dirfd.as_fd(), &self.path, flags, Mode::empty())?;
+        let len = match rustix::fs::fstat(&fd) {
+            Ok(s) if FileType::from_raw_mode(s.st_mode as _).is_file() => s.st_size as u64,
+            // It may block, for example a named pipe.
+            _ => {
+                self.file = Some(fd);
+                return Ok(0);
+            }
+        };
+        // Read a file of the expected size at once.
+        self.buffer
+            .try_reserve_exact(usize::try_from(len).unwrap_or(0))?;
+        if len <= self.max_len as u64 {
+            check_abandoned(&self.abandoned)?;
+            if self.read_to_end(&fd)? {
+                return Ok(self.buffer.len());
+            }
+            self.buffer.clear();
+        }
+        self.file = Some(fd);
+        Ok(0)
+    }
+
+    /// Returns `false` if there are more than `max_len` bytes.
+    fn read_to_end(&mut self, fd: &OwnedFd) -> io::Result<bool> {
+        use rustix::{
+            buffer::spare_capacity,
+            io::{read, retry_on_intr},
+        };
+
+        while self.buffer.len() <= self.max_len {
+            let len = if self.buffer.len() == self.buffer.capacity() {
+                // The buffer may fit exactly. Look for more data before growing
+                // it. The size may also be wrong, for example it is 0 for the
+                // files in `/proc`.
+                let mut probe = [0; 32];
+                let len = retry_on_intr(|| read(fd, &mut probe))?;
+                if len > 0 {
+                    self.buffer.try_reserve(8192)?;
+                    self.buffer.extend_from_slice(&probe[..len]);
+                }
+                len
+            } else {
+                retry_on_intr(|| read(fd, spare_capacity(&mut self.buffer)))?
+            };
+            if len == 0 {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+impl<S: AsFd> IntoInner for ReadFile<S> {
+    /// The data, or an empty buffer and the file if it is not read. The buffer
+    /// has the capacity for the whole file if the size is known.
+    type Inner = (Vec<u8>, Option<OwnedFd>);
+
+    fn into_inner(self) -> Self::Inner {
+        (self.buffer, self.file)
+    }
+}
+
+/// Create or truncate a file, and write the buffer to it if it is a regular
+/// file and the buffer has at most `max_len` bytes. If it isn't, the opened
+/// file is returned instead.
+///
+/// It always runs in the thread pool. It stops before the next step after
+/// `abandoned` is set.
+pub struct WriteFile<T: IoBuf, S: AsFd> {
+    pub(crate) dirfd: S,
+    pub(crate) path: CString,
+    pub(crate) mode: Mode,
+    pub(crate) buffer: T,
+    pub(crate) max_len: usize,
+    pub(crate) abandoned: Arc<AtomicBool>,
+    pub(crate) file: Option<OwnedFd>,
+}
+
+impl<T: IoBuf, S: AsFd> WriteFile<T, S> {
+    /// Create [`WriteFile`].
+    pub fn new(
+        dirfd: S,
+        path: CString,
+        mode: Mode,
+        buffer: T,
+        max_len: usize,
+        abandoned: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            dirfd,
+            path,
+            mode,
+            buffer,
+            max_len,
+            abandoned,
+            file: None,
+        }
+    }
+
+    pub(crate) fn call(&mut self) -> io::Result<usize> {
+        use std::os::unix::fs::FileExt;
+
+        check_abandoned(&self.abandoned)?;
+        let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::CLOEXEC;
+        let fd = openat(self.dirfd.as_fd(), &self.path, flags, self.mode)?;
+        let file = std::fs::File::from(fd);
+        let data = self.buffer.as_init();
+        // Other files may block, for example a named pipe.
+        if data.len() <= self.max_len && file.metadata().is_ok_and(|metadata| metadata.is_file()) {
+            check_abandoned(&self.abandoned)?;
+            file.write_all_at(data, 0)?;
+            return Ok(data.len());
+        }
+        self.file = Some(file.into());
+        Ok(0)
+    }
+}
+
+impl<T: IoBuf, S: AsFd> IntoInner for WriteFile<T, S> {
+    /// The buffer, and the file if it is not written.
+    type Inner = (T, Option<OwnedFd>);
+
+    fn into_inner(self) -> Self::Inner {
+        (self.buffer, self.file)
     }
 }
 

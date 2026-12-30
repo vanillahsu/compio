@@ -98,6 +98,30 @@ unsafe impl<S: AsFd, T: IoBufMut> OpCode for FGetXattr<S, T> {
     }
 }
 
+unsafe impl<S: AsFd> OpCode for ReadFile<S> {
+    type Control = ();
+
+    fn create_entry(&mut self, _: &mut Self::Control) -> OpEntry {
+        OpEntry::Blocking
+    }
+
+    fn call_blocking(&mut self, _: &mut Self::Control) -> io::Result<usize> {
+        self.call()
+    }
+}
+
+unsafe impl<T: IoBuf, S: AsFd> OpCode for WriteFile<T, S> {
+    type Control = ();
+
+    fn create_entry(&mut self, _: &mut Self::Control) -> OpEntry {
+        OpEntry::Blocking
+    }
+
+    fn call_blocking(&mut self, _: &mut Self::Control) -> io::Result<usize> {
+        self.call()
+    }
+}
+
 unsafe impl<S: AsFd> OpCode for TruncateFile<S> {
     type Control = ();
 

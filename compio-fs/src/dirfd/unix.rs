@@ -1,7 +1,7 @@
 use std::{io, path::Path};
 
 use compio_driver::{
-    ToSharedFd,
+    SharedFd, ToSharedFd,
     op::{HardLink, Rename, Symlink, Unlink},
 };
 
@@ -15,6 +15,10 @@ pub struct Dir {
 }
 
 impl Dir {
+    pub fn shared_fd(&self) -> SharedFd<std::fs::File> {
+        self.inner.to_shared_fd()
+    }
+
     pub async fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         let file = OpenOptions::new()
             .read(true)

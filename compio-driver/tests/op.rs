@@ -589,3 +589,61 @@ fn drop_with_pending_multishot_cqes() {
         "the driver released a multishot key more than once"
     );
 }
+
+/// Small regular files are done at once, and the others are only opened.
+#[cfg(unix)]
+#[test]
+fn read_write_file() {
+    use std::{
+        ffi::CString,
+        os::unix::ffi::OsStrExt,
+        sync::{Arc, atomic::AtomicBool},
+    };
+
+    use compio_buf::IntoInner;
+    use compio_driver::op::{CurrentDir, ReadFile, WriteFile};
+
+    const MAX: usize = 100_000;
+
+    let mut driver = Proactor::new().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let path = CString::new(temp.path().join("file").as_os_str().as_bytes()).unwrap();
+    let null = CString::new("/dev/null").unwrap();
+    let mode = Mode::from_bits_retain(0o600);
+    let run = Arc::new(AtomicBool::new(false));
+
+    let mut write = |path: &CString, len: usize, abandoned: &Arc<AtomicBool>| {
+        let op = WriteFile::new(
+            CurrentDir,
+            path.clone(),
+            mode,
+            vec![1; len],
+            MAX,
+            abandoned.clone(),
+        );
+        let BufResult(res, op) = push_and_wait(&mut driver, op);
+        let (buf, file) = op.into_inner();
+        assert_eq!(buf.len(), len);
+        res.map(|n| (n, file.is_some()))
+    };
+    assert_eq!(write(&null, 1, &run).unwrap(), (0, true));
+    assert_eq!(write(&path, MAX + 1, &run).unwrap(), (0, true));
+    let stop = Arc::new(AtomicBool::new(true));
+    assert_eq!(write(&path, MAX, &run).unwrap(), (MAX, false));
+    write(&path, 1, &stop).unwrap_err();
+
+    let mut read = |path: &CString, max, abandoned: &Arc<AtomicBool>| {
+        let op = ReadFile::new(CurrentDir, path.clone(), max, abandoned.clone());
+        let BufResult(res, op) = push_and_wait(&mut driver, op);
+        let (buf, file) = op.into_inner();
+        res.map(|n| {
+            assert_eq!(buf.len(), n);
+            (n, file.is_some())
+        })
+    };
+    // It isn't truncated by the abandoned one.
+    assert_eq!(read(&path, MAX, &run).unwrap(), (MAX, false));
+    assert_eq!(read(&path, MAX - 1, &run).unwrap(), (0, true));
+    assert_eq!(read(&null, MAX, &run).unwrap(), (0, true));
+    read(&path, MAX, &stop).unwrap_err();
+}
