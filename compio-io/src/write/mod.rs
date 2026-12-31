@@ -2,7 +2,7 @@
 use std::alloc::Allocator;
 use std::io::Cursor;
 
-use compio_buf::{BufResult, IntoInner, IoBuf, IoBufExt, IoVectoredBuf, buf_try, t_alloc};
+use compio_buf::{BufResult, IntoInner, IoBuf, IoBufExt, IoVectoredBuf, buf_try};
 
 use crate::IoResult;
 

@@ -131,6 +131,22 @@ use synchrony::unsync as sync;
 
 type PinBoxFuture<T> = Pin<Box<dyn Future<Output = T>>>;
 
+/// Like `compio_buf::t_alloc`, but it depends on the feature of this crate.
+/// Another crate may enable the one of `compio-buf` only.
+#[cfg(not(feature = "allocator_api"))]
+macro_rules! t_alloc {
+    ($b:tt, $t:ty, $a:ident) => {
+        $b<$t>
+    };
+}
+
+#[cfg(feature = "allocator_api")]
+macro_rules! t_alloc {
+    ($b:tt, $t:ty, $a:ident) => {
+        $b<$t, $a>
+    };
+}
+
 #[cfg(feature = "ancillary")]
 pub mod ancillary;
 mod buffer;
