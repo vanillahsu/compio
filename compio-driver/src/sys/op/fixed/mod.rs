@@ -36,6 +36,14 @@ fixed_op!(
     Write,
     IoBuf
 );
+#[cfg(kqueue)]
+impl<B: FixedBuf + IoBufMut, S> ReadFixed<B, S> {
+    /// Set the way to wait for the file, see [`ReadWait`](super::ReadWait).
+    pub fn with_wait(self, wait: super::ReadWait) -> Self {
+        Self(self.0.with_wait(wait))
+    }
+}
+
 fixed_op!(
     /// Read into a fixed buffer at the specified offset.
     ReadFixedAt,

@@ -8,8 +8,11 @@ use compio_buf::{BufResult, IntoInner, IoBuf, IoBufMut};
 ))]
 use compio_driver::op::ReadWait;
 use compio_driver::{
-    AsFd, AsRawFd, BorrowedFd, BufferRef, RawFd, SharedFd, ToSharedFd,
-    op::{BufResultExt, Read, ReadManaged, ReadMulti, ResultTakeBuffer, Write},
+    AsFd, AsRawFd, BorrowedFd, BufferRef, FixedBuf, RawFd, SharedFd, ToSharedFd,
+    op::{
+        BufResultExt, Read, ReadFixed, ReadFixedAt, ReadManaged, ReadMulti, ResultTakeBuffer,
+        Write, WriteFixed, WriteFixedAt,
+    },
 };
 use compio_io::{AsyncRead, AsyncWrite, util::Splittable};
 use futures_util::Stream;
@@ -21,7 +24,10 @@ use {
 
 use crate::{
     Attacher, Runtime, SubmitMultiStream,
-    io::{AsyncReadManaged, AsyncReadMulti},
+    io::{
+        AsyncReadFixed, AsyncReadFixedAt, AsyncReadManaged, AsyncReadMulti, AsyncWriteFixed,
+        AsyncWriteFixedAt,
+    },
 };
 
 #[cfg(windows)]
@@ -68,7 +74,11 @@ macro_rules! read_op {
     }};
 }
 
-/// Providing implementations for [`AsyncRead`] and [`AsyncWrite`].
+/// A descriptor implementing [`AsyncRead`] and [`AsyncWrite`].
+///
+/// Use [`AsyncReadFixed`] and [`AsyncWriteFixed`] for stream I/O with a fixed
+/// buffer. For seekable descriptors, [`AsyncReadFixedAt`] and
+/// [`AsyncWriteFixedAt`] take an explicit byte offset.
 #[derive(Debug)]
 pub struct AsyncFd<T: AsFd> {
     inner: Attacher<T>,
@@ -139,6 +149,33 @@ impl<T: AsFd + 'static> AsyncRead for &AsyncFd<T> {
         let op = read_op!(self, ReadVectored::new(fd, buf));
         let res = crate::submit(op).await.into_inner();
         unsafe { res.map_vec_advanced() }
+    }
+}
+
+impl<T: AsFd + 'static> AsyncReadFixed for AsyncFd<T> {
+    #[inline]
+    async fn read_fixed<B: FixedBuf + IoBufMut>(&mut self, buf: B) -> BufResult<usize, B> {
+        (&*self).read_fixed(buf).await
+    }
+}
+
+impl<T: AsFd + 'static> AsyncReadFixed for &AsyncFd<T> {
+    async fn read_fixed<B: FixedBuf + IoBufMut>(&mut self, buf: B) -> BufResult<usize, B> {
+        let op = read_op!(self, ReadFixed::new(self.to_shared_fd(), buf));
+        let res = crate::submit(op).await.into_inner();
+        // SAFETY: A successful read initialized the reported prefix of the
+        // view.
+        unsafe { res.map_advanced() }
+    }
+}
+
+impl<T: AsFd + 'static> AsyncReadFixedAt for AsyncFd<T> {
+    async fn read_fixed_at<B: FixedBuf + IoBufMut>(&self, buf: B, pos: u64) -> BufResult<usize, B> {
+        let op = ReadFixedAt::new(self.to_shared_fd(), pos, buf);
+        let res = crate::submit(op).await.into_inner();
+        // SAFETY: A successful read initialized the reported prefix of the
+        // view.
+        unsafe { res.map_advanced() }
     }
 }
 
@@ -236,6 +273,34 @@ impl<T: AsFd + 'static> AsyncWrite for &AsyncFd<T> {
 
     async fn shutdown(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+impl<T: AsFd + 'static> AsyncWriteFixed for AsyncFd<T> {
+    #[inline]
+    async fn write_fixed<B: FixedBuf>(&mut self, buf: B) -> BufResult<usize, B> {
+        (&*self).write_fixed(buf).await
+    }
+}
+
+impl<T: AsFd + 'static> AsyncWriteFixed for &AsyncFd<T> {
+    async fn write_fixed<B: FixedBuf>(&mut self, buf: B) -> BufResult<usize, B> {
+        let op = WriteFixed::new(self.to_shared_fd(), buf);
+        crate::submit(op).await.into_inner()
+    }
+}
+
+impl<T: AsFd + 'static> AsyncWriteFixedAt for AsyncFd<T> {
+    #[inline]
+    async fn write_fixed_at<B: FixedBuf>(&mut self, buf: B, pos: u64) -> BufResult<usize, B> {
+        (&*self).write_fixed_at(buf, pos).await
+    }
+}
+
+impl<T: AsFd + 'static> AsyncWriteFixedAt for &AsyncFd<T> {
+    async fn write_fixed_at<B: FixedBuf>(&mut self, buf: B, pos: u64) -> BufResult<usize, B> {
+        let op = WriteFixedAt::new(self.to_shared_fd(), pos, buf);
+        crate::submit(op).await.into_inner()
     }
 }
 

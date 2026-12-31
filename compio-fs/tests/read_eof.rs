@@ -18,8 +18,10 @@ use std::{
 use compio_buf::BufResult;
 use compio_io::AsyncRead;
 use compio_runtime::{
+    FixedPool, FixedRef, FixedRefExt,
     fd::AsyncFd,
-    io::{AsyncReadManaged, AsyncReadMulti},
+    io::{AsyncReadFixed, AsyncReadManaged, AsyncReadMulti},
+    register_pool,
     time::{sleep, timeout},
 };
 use futures_util::{FutureExt, StreamExt};
@@ -70,6 +72,22 @@ async fn read_vectored() {
                 .expect("never completes");
             assert_eq!(res.unwrap(), data.len());
             assert_eq!(buf.concat(), data);
+        }
+    }
+}
+
+#[compio_macros::test]
+async fn read_fixed() {
+    register_pool(FixedPool::builder().count(1).build().unwrap()).unwrap();
+    for (file, data) in cases() {
+        let mut fd = AsyncFd::new(file).unwrap();
+        for data in [data, b""] {
+            let buf = FixedRef::get().await.unwrap();
+            let BufResult(res, buf) = timeout(TIMEOUT, fd.read_fixed(buf))
+                .await
+                .expect("never completes");
+            assert_eq!(res.unwrap(), data.len());
+            assert_eq!(&*buf, data);
         }
     }
 }
