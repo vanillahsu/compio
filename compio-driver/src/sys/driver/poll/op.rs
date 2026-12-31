@@ -68,6 +68,11 @@ impl Decision {
         Self::blocking_file(FileAccess::Write, false)
     }
 
+    #[cfg(freebsd)]
+    pub(crate) fn blocking_send() -> Self {
+        Self::blocking_file(FileAccess::Send, false)
+    }
+
     /// For the operations which release something.
     pub(crate) fn blocking_close() -> Self {
         Self::blocking_file(FileAccess::Read, true)

@@ -25,6 +25,8 @@ use super::*;
 /// for those of 4 KiB, and fewer threads make the writes slower.
 const READERS: usize = 4;
 const WRITERS: usize = 8;
+#[cfg(freebsd)]
+const SENDERS: usize = 4;
 
 /// A read which takes longer than this has probably waited for the disk, or the
 /// file is so large that the handoff doesn't matter. The metadata of a file may
@@ -66,6 +68,12 @@ pub(crate) enum FileAccess {
     /// these at the same time wait for each other, for example if ZFS renames
     /// files.
     Write,
+    /// It sends a part of a file to a socket. It takes long even if the file is
+    /// cached, because the kernel does much of the work of the network there,
+    /// and more threads would compete for the CPUs and the locks. So only the
+    /// jobs which have read from the disk are slow ones, see [`elapsed_of`].
+    #[cfg(freebsd)]
+    Send,
 }
 
 impl FileAccess {
@@ -73,6 +81,8 @@ impl FileAccess {
         match self {
             Self::Read => READERS,
             Self::Write => WRITERS,
+            #[cfg(freebsd)]
+            Self::Send => SENDERS,
         }
     }
 }
@@ -133,7 +143,7 @@ impl State {
         // If the writes are slow, they compete with each other, and more
         // threads make it worse. Only the watcher replaces the ones which take
         // several milliseconds.
-        let slow = access == FileAccess::Read && elapsed > SLOW_READ;
+        let slow = access != FileAccess::Write && elapsed > SLOW_READ;
         if !slow {
             self.limit = (self.limit - 1).max(access.min_limit());
         } else if !self.jobs.is_empty() {
@@ -150,6 +160,33 @@ impl State {
         self.previous = self.current;
         self.current = 0;
     }
+}
+
+/// The time since the job of this thread was started. It is zero for
+/// [`FileAccess::Send`] if the file was cached. The thread may have waited for
+/// a lock then, but more threads would make that worse.
+fn elapsed_of(access: FileAccess, start: Instant) -> Duration {
+    let elapsed = start.elapsed();
+    match access {
+        #[cfg(freebsd)]
+        FileAccess::Send if elapsed > SLOW_READ && !has_read_from_disk() => Duration::ZERO,
+        _ => elapsed,
+    }
+}
+
+/// Whether this thread has read from a disk since the last call. ZFS counts
+/// that. On UFS, `sendfile` doesn't wait for the disk.
+///
+/// Other jobs of the thread count, too, but that is rare enough.
+#[cfg(freebsd)]
+fn has_read_from_disk() -> bool {
+    thread_local! {
+        static LAST: std::cell::Cell<libc::c_long> = const { std::cell::Cell::new(0) };
+    }
+    let mut usage: libc::rusage = unsafe { mem::zeroed() };
+    // It can't fail with these arguments.
+    unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut usage) };
+    LAST.replace(usage.ru_inblock) != usage.ru_inblock
 }
 
 struct Queue {
@@ -169,6 +206,8 @@ struct Queue {
 pub(super) struct FileQueues {
     read: Arc<Queue>,
     write: Arc<Queue>,
+    #[cfg(freebsd)]
+    send: Arc<Queue>,
 }
 
 impl FileQueues {
@@ -205,6 +244,8 @@ impl FileQueues {
         (workers.limit > 2 * WRITERS).then(|| Self {
             read: queue(FileAccess::Read),
             write: queue(FileAccess::Write),
+            #[cfg(freebsd)]
+            send: queue(FileAccess::Send),
         })
     }
 
@@ -212,6 +253,8 @@ impl FileQueues {
         match access {
             FileAccess::Read => &self.read,
             FileAccess::Write => &self.write,
+            #[cfg(freebsd)]
+            FileAccess::Send => &self.send,
         }
     }
 
@@ -246,7 +289,8 @@ impl Queue {
             self.spawn(Box::new(move |worker| {
                 let start = Instant::now();
                 job(worker);
-                this.run(epoch, worker, Some(start.elapsed()));
+                let elapsed = elapsed_of(this.access, start);
+                this.run(epoch, worker, Some(elapsed));
             }));
             return;
         }
@@ -333,13 +377,14 @@ impl Queue {
                 self.spawn(Box::new(move |worker| {
                     let start = Instant::now();
                     job(worker);
-                    this.run(epoch, worker, Some(start.elapsed()));
+                    let elapsed = elapsed_of(this.access, start);
+                    this.run(epoch, worker, Some(elapsed));
                 }));
                 return;
             }
             let start = Instant::now();
             job(worker);
-            elapsed = Some(start.elapsed());
+            elapsed = Some(elapsed_of(self.access, start));
         }
     }
 
@@ -403,6 +448,12 @@ mod tests {
     use super::*;
 
     const TIMEOUT: Duration = Duration::from_secs(10);
+    const ALL: &[FileAccess] = &[
+        Read,
+        Write,
+        #[cfg(freebsd)]
+        FileAccess::Send,
+    ];
     /// The watcher does nothing during the test.
     const NEVER: Duration = Duration::from_secs(3600);
 
@@ -457,7 +508,7 @@ mod tests {
     /// No more threads than allowed are used, and the others are not affected.
     #[test]
     fn limited() {
-        for (access, other) in [(Read, Write), (Write, Read)] {
+        for &access in ALL {
             let max = access.min_limit();
             let (_pool, files) = queues(256, NEVER);
             let (release, starts) = submit_blocked(&files, access, 100);
@@ -465,7 +516,9 @@ mod tests {
                 starts.recv_timeout(TIMEOUT).unwrap();
             }
             assert!(starts.recv_timeout(Duration::from_millis(20)).is_err());
-            finish_one(&files, other);
+            for &other in ALL.iter().filter(|other| **other != access) {
+                finish_one(&files, other);
+            }
 
             drop(release);
             for _ in max..100 {
@@ -478,7 +531,7 @@ mod tests {
     /// The watcher finds the stuck jobs.
     #[test]
     fn stuck() {
-        for access in [Read, Write] {
+        for &access in ALL {
             let (_pool, files) = queues(256, WATCH_INTERVAL);
             let (_release, _starts) = submit_blocked(&files, access, 40);
             finish_one(&files, access);
@@ -509,7 +562,7 @@ mod tests {
     /// The stuck threads don't slow down the others, and are not kept.
     #[test]
     fn stuck_threads_do_not_count() {
-        for access in [Read, Write] {
+        for &access in ALL {
             let max = access.min_limit();
             let (_pool, files) = queues(256, NEVER);
             let queue = files.queue(access);
@@ -627,7 +680,7 @@ mod tests {
     /// again with fast ones.
     #[test]
     fn slow() {
-        for access in [Read, Write] {
+        for &access in ALL {
             let min = access.min_limit();
             let (_pool, files) = queues(256, NEVER);
             let (open, gate) = unbounded::<()>();
@@ -647,12 +700,23 @@ mod tests {
             let max = (0..200).map(|_| rx.recv_timeout(TIMEOUT).unwrap()).max();
             match access {
                 Read => assert!(max.unwrap() > min * 2),
-                Write => assert!(max.unwrap() <= min),
+                _ => assert!(max.unwrap() <= min),
             }
             wait_until(|| {
                 finish_one(&files, access);
                 files.queue(access).lock().limit == min
             });
+        }
+    }
+
+    /// Sending a cached file doesn't get more threads, even if it is slow.
+    #[cfg(freebsd)]
+    #[test]
+    fn slow_without_disk() {
+        for (access, slow) in [(Read, true), (FileAccess::Send, false)] {
+            let start = Instant::now();
+            thread::sleep(Duration::from_millis(1));
+            assert_eq!(elapsed_of(access, start) > SLOW_READ, slow);
         }
     }
 
@@ -668,7 +732,7 @@ mod tests {
             state.jobs.push_back(Box::new(|_| ()));
             state.limit = access.min_limit();
             for _ in 0..100 {
-                assert_eq!(state.adjust(access, slow), access == Read);
+                assert_eq!(state.adjust(access, slow), access != Write);
                 for _ in 0..fast {
                     assert!(!state.adjust(access, FAST));
                 }

@@ -192,6 +192,19 @@ unsafe impl<S: AsFd> OpCode for CreateDirAll<S> {
     }
 }
 
+#[cfg(freebsd)]
+unsafe impl<S1: AsFd, S2: AsFd> OpCode for SendFile<S1, S2> {
+    type Control = ();
+
+    fn pre_submit(&mut self, _: &mut Self::Control) -> io::Result<Decision> {
+        Ok(Decision::blocking_send())
+    }
+
+    fn operate(&mut self, _: &mut Self::Control) -> Poll<io::Result<usize>> {
+        Poll::Ready(self.call())
+    }
+}
+
 unsafe impl<S: AsFd> OpCode for TruncateFile<S> {
     type Control = ();
 

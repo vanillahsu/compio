@@ -551,6 +551,84 @@ impl<S1: AsFd, S2: AsFd> HardLink<S1, S2> {
     }
 }
 
+/// Send a part of a file to a connected stream socket, without copying it
+/// through the user space.
+///
+/// It runs in the thread pool, because the kernel may read the file from the
+/// disk. It returns the number of bytes sent, which is less than `len` if the
+/// socket is full, and 0 at the end of the file. If nothing could be sent, it
+/// fails with [`WouldBlock`]; wait with [`PollOnce`] then.
+///
+/// `SO_NOSIGPIPE` is set for the socket.
+///
+/// [`WouldBlock`]: io::ErrorKind::WouldBlock
+#[cfg(freebsd)]
+pub struct SendFile<S1, S2> {
+    pub(crate) file: S1,
+    pub(crate) offset: u64,
+    pub(crate) socket: S2,
+    pub(crate) len: usize,
+}
+
+#[cfg(freebsd)]
+impl<S1, S2> SendFile<S1, S2> {
+    /// Create [`SendFile`].
+    pub fn new(file: S1, offset: u64, socket: S2, len: usize) -> Self {
+        Self {
+            file,
+            offset,
+            socket,
+            len,
+        }
+    }
+
+    pub(crate) fn call(&mut self) -> io::Result<usize>
+    where
+        S1: AsFd,
+        S2: AsFd,
+    {
+        // Zero means the whole file for `sendfile`.
+        if self.len == 0 {
+            return Ok(0);
+        }
+        let offset = libc::off_t::try_from(self.offset)
+            .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+        let socket = self.socket.as_fd();
+        // There is no flag like `MSG_NOSIGNAL`.
+        rustix::net::sockopt::set_socket_nosigpipe(socket, true)?;
+        loop {
+            let mut sent = 0;
+            let res = unsafe {
+                libc::sendfile(
+                    self.file.as_fd().as_raw_fd(),
+                    socket.as_raw_fd(),
+                    offset,
+                    self.len,
+                    std::ptr::null_mut(),
+                    &mut sent,
+                    0,
+                )
+            };
+            if res == 0 || sent > 0 {
+                return Ok(sent as _);
+            }
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::Interrupted {
+                return Err(e);
+            }
+        }
+    }
+}
+
+#[cfg(freebsd)]
+impl<S1, S2> IntoInner for SendFile<S1, S2> {
+    type Inner = (S1, S2);
+
+    fn into_inner(self) -> Self::Inner {
+        (self.file, self.socket)
+    }
+}
+
 /// Poll a file descriptor for specified [`Interest`].
 pub struct PollOnce<S> {
     pub(crate) fd: S,
