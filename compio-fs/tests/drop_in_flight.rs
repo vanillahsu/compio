@@ -23,6 +23,10 @@ fn drop_in_flight() {
     let mut file = tempfile::NamedTempFile::new().unwrap();
     file.write_all(&vec![1; LEN]).unwrap();
 
+    // FreeBSD opens `libgcc_s.so.1` for a moment when the first thread of the
+    // process exits. Don't count it if a worker of the runtime is that thread.
+    std::thread::spawn(|| {}).join().unwrap();
+
     // Some fds are created once and kept.
     let run = || {
         Runtime::new().unwrap().block_on(async {
