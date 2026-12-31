@@ -1544,3 +1544,88 @@ fn undispatched_shutdown() {
     }
     assert!(undispatched > 0);
 }
+
+/// FreeBSD is late by 5% of the timeout if it is waited for at once.
+#[test]
+fn accurate_timeout() {
+    const TIMEOUT: Duration = Duration::from_millis(600);
+    const MAX_LATE: Duration = Duration::from_millis(12);
+
+    let mut driver = Proactor::new().unwrap();
+    driver.poll(Some(Duration::ZERO)).ok();
+    // The machine may be busy, so once is enough.
+    let mut late = vec![];
+    while late.len() < 10 {
+        let start = Instant::now();
+        let err = driver.poll(Some(TIMEOUT)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        late.push(start.elapsed().checked_sub(TIMEOUT).expect("too early"));
+        if late.last() < Some(&MAX_LATE) {
+            return;
+        }
+    }
+    panic!("always late: {late:?}");
+}
+
+/// The events should be reported in each part of the time.
+#[test]
+fn event_before_timeout() {
+    for delay in [50, 370, 392] {
+        for wake in [false, true] {
+            // The machine may be busy, so once is enough.
+            let delay = Duration::from_millis(delay);
+            assert!(
+                (0..10).any(|_| poll_with_event_after(delay, wake)),
+                "always late, {delay:?}, {wake}"
+            );
+        }
+    }
+}
+
+/// Returns false if the event is reported late, or not by the first poll.
+fn poll_with_event_after(delay: Duration, wake: bool) -> bool {
+    const TIMEOUT: Duration = Duration::from_millis(400);
+    const LONG_TIMEOUT: Duration = Duration::from_secs(20);
+
+    let mut driver = Proactor::new().unwrap();
+    driver.poll(Some(Duration::ZERO)).ok();
+    let (mut tx, rx) = UnixStream::pair().unwrap();
+    let fd = SharedFd::new(rx);
+    driver.attach(fd.as_raw_fd()).unwrap();
+    let PushEntry::Pending(key) = driver.push(PollOnce::new(fd, Interest::Readable)) else {
+        panic!("there is no data yet");
+    };
+    let waker = driver.waker();
+    let start = Instant::now();
+    let thread = std::thread::spawn(move || {
+        // Sleeping may take some 5% longer.
+        std::thread::sleep(delay - Duration::from_millis(40));
+        while start.elapsed() < delay {
+            std::hint::spin_loop();
+        }
+        if wake {
+            waker.wake();
+        } else {
+            tx.write_all(b"x").unwrap();
+        }
+        tx
+    });
+    let res = driver.poll(Some(TIMEOUT));
+    let end = start.elapsed();
+    let _tx = thread.join().unwrap();
+    if let Err(e) = &res {
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        // FreeBSD reports a timeout even if there was an event before, if the
+        // thread doesn't run again until the deadline. The event isn't lost:
+        // the next poll doesn't wait, but it may report a timeout if the
+        // driver was woken while it didn't wait.
+        let start = Instant::now();
+        let res = driver.poll(Some(LONG_TIMEOUT));
+        assert!(start.elapsed() < LONG_TIMEOUT, "the event is lost, {wake}");
+        assert!(wake || res.is_ok());
+    }
+    if !wake {
+        assert!(driver.pop(key).is_ready());
+    }
+    res.is_ok() && end < delay + Duration::from_millis(100)
+}

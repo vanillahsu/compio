@@ -62,6 +62,14 @@ const MAX_INLINE_TIME: Duration = Duration::from_micros(100);
 /// seconds and above, so anything longer than this waits without a timeout.
 const MAX_TIMEOUT: Duration = Duration::from_secs(100_000_000);
 
+/// FreeBSD wakes up later than asked for to save power, by 5% of the timeout or
+/// more by default, see the sysctl `kern.timecounter.alloweddeviation`. Being
+/// late doesn't matter much for the timeouts up to this one: 10 ms were 0.6 ms
+/// late, but 20 ms were 2.3 ms late. The longer ones are waited for in parts,
+/// see [`Driver::wait_in_parts`].
+#[cfg(freebsd)]
+const MAX_WAIT_AT_ONCE: Duration = Duration::from_millis(10);
+
 #[inline]
 fn make_kevent(
     ident: libc::uintptr_t,
@@ -811,6 +819,31 @@ impl Driver {
         Ok(())
     }
 
+    /// Wait for events. There are none if it times out.
+    fn wait(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        #[cfg(freebsd)]
+        if let Some(timeout) = timeout.filter(|timeout| *timeout > MAX_WAIT_AT_ONCE) {
+            return self.wait_in_parts(timeout);
+        }
+        self.kevent(timeout)
+    }
+
+    /// Wait for most of the time first, so that being late doesn't matter,
+    /// and then for the rest of it.
+    #[cfg(freebsd)]
+    fn wait_in_parts(&mut self, timeout: Duration) -> io::Result<()> {
+        let start = Instant::now();
+        let mut rest = timeout;
+        while rest > MAX_WAIT_AT_ONCE {
+            self.kevent(Some(rest - rest / 8))?;
+            if self.has_events() {
+                return Ok(());
+            }
+            rest = timeout.saturating_sub(start.elapsed());
+        }
+        self.kevent(Some(rest))
+    }
+
     /// Handle a change rejected by the kernel. Returns true if it is ignored.
     fn handle_change_error(&mut self, ev: &libc::kevent) -> bool {
         // The fd may be closed, or the event may be delivered already.
@@ -1107,7 +1140,7 @@ impl Driver {
         // Ask again if the call fails, or if there was no place for more
         // events.
         self.recheck = true;
-        let res = self.kevent(timeout);
+        let res = self.wait(timeout);
         self.recheck = res.is_err() || self.events.len() == self.events.capacity();
         self.notify.set_awake();
         let interrupted = match res {
