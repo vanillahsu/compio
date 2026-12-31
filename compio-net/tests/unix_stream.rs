@@ -153,7 +153,8 @@ async fn write_with_empty_ancillary() {
 async fn received_fd_is_close_on_exec() {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
-    use compio_io::ancillary::{AncillaryIter, AsyncReadAncillaryManaged, AsyncWriteAncillary};
+    use compio_io::ancillary::{AncillaryIter, AsyncWriteAncillary};
+    use compio_runtime::io::ancillary::AsyncReadAncillaryManaged;
 
     fn check(control: &[u8], flags: ReturnFlags) {
         assert_eq!(flags, ReturnFlags::empty());

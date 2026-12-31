@@ -16,9 +16,10 @@ use std::{
 };
 
 use compio_buf::BufResult;
-use compio_io::{AsyncRead, AsyncReadManaged, AsyncReadMulti};
+use compio_io::AsyncRead;
 use compio_runtime::{
     fd::AsyncFd,
+    io::{AsyncReadManaged, AsyncReadMulti},
     time::{sleep, timeout},
 };
 use futures_util::{FutureExt, StreamExt};

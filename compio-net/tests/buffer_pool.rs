@@ -1,10 +1,14 @@
 use std::{net::Ipv6Addr, num::NonZeroU16};
 
 use compio_io::{
-    AsyncReadManaged, AsyncReadMulti, AsyncWriteExt,
-    ancillary::{AncillaryBuf, AsyncReadAncillaryManaged, AsyncReadAncillaryMulti, ReturnFlags},
+    AsyncWriteExt,
+    ancillary::{AncillaryBuf, ReturnFlags},
 };
 use compio_net::{TcpListener, TcpStream, UdpSocket, UnixListener, UnixStream};
+use compio_runtime::io::{
+    AsyncReadManaged, AsyncReadMulti,
+    ancillary::{AsyncReadAncillaryManaged, AsyncReadAncillaryMulti},
+};
 use futures_util::{StreamExt, TryStreamExt};
 
 #[compio_macros::test]

@@ -52,8 +52,10 @@ fn recv_msg_multi() {
 mod async_fd {
     use std::os::unix::net::UnixStream;
 
-    use compio_io::{AsyncReadManaged, AsyncReadMulti};
-    use compio_runtime::fd::AsyncFd;
+    use compio_runtime::{
+        fd::AsyncFd,
+        io::{AsyncReadManaged, AsyncReadMulti},
+    };
 
     use super::*;
 
