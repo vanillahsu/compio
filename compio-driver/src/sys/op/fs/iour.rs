@@ -122,6 +122,18 @@ unsafe impl<T: IoBuf, S: AsFd> OpCode for WriteFile<T, S> {
     }
 }
 
+unsafe impl<S: AsFd> OpCode for CreateDirAll<S> {
+    type Control = ();
+
+    fn create_entry(&mut self, _: &mut Self::Control) -> OpEntry {
+        OpEntry::Blocking
+    }
+
+    fn call_blocking(&mut self, _: &mut Self::Control) -> io::Result<usize> {
+        self.call()
+    }
+}
+
 unsafe impl<S: AsFd> OpCode for TruncateFile<S> {
     type Control = ();
 

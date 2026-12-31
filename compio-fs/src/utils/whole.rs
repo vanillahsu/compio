@@ -1,8 +1,9 @@
-//! Read and write a whole small file in one job of the thread pool.
+//! Read and write a whole small file, or create several directories, in one job
+//! of the thread pool.
 //!
-//! The polling drivers open files in the thread pool anyway. It is much cheaper
-//! to do the rest there as well than to come back to the driver after each
-//! step.
+//! The polling drivers open files and create directories in the thread pool
+//! anyway. It is much cheaper to do the rest there as well than to come back to
+//! the driver after each step.
 
 use std::{
     ffi::CString,
@@ -16,7 +17,7 @@ use std::{
 };
 
 use compio_buf::{BufResult, IntoInner, IoBuf, buf_try};
-use compio_driver::op::{Mode, ReadFile, WriteFile};
+use compio_driver::op::{CreateDirAll, Mode, ReadFile, WriteFile};
 use compio_io::{AsyncReadAtExt, AsyncWriteAtExt};
 
 use crate::{File, path_string};
@@ -95,6 +96,17 @@ pub(crate) async fn write<B: IoBuf>(
     file.write_all_at(buf, 0).await
 }
 
+pub(crate) async fn create_dir_all(
+    dir: impl AsFd + 'static,
+    path: &Path,
+    mode: Mode,
+) -> io::Result<()> {
+    let guard = Guard::default();
+    let op = CreateDirAll::new(dir, path_string(path)?, mode, guard.0.clone());
+    compio_runtime::submit(op).await.0?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use compio_driver::op::CurrentDir;
@@ -121,5 +133,25 @@ mod tests {
             assert_eq!(res.unwrap(), if done { len } else { 0 });
             assert_eq!(op.into_inner().1.is_none(), done);
         }
+    }
+
+    /// Nothing is created after the guard of the future is dropped.
+    #[compio_macros::test]
+    async fn abandoned() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("a").join("b");
+        let guard = Guard::default();
+        let op = |guard: &Guard| {
+            let path = path_string(&path).unwrap();
+            CreateDirAll::new(CurrentDir, path, Mode::RWXU, guard.0.clone())
+        };
+        let create = op(&guard);
+        drop(guard);
+        compio_runtime::submit(create).await.0.unwrap_err();
+        assert!(!temp.path().join("a").exists());
+
+        let guard = Guard::default();
+        compio_runtime::submit(op(&guard)).await.0.unwrap();
+        assert!(path.is_dir());
     }
 }

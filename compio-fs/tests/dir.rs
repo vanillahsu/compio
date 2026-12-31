@@ -54,3 +54,21 @@ async fn metadata_of_empty_path() {
         );
     }
 }
+
+/// The paths are relative to the directory.
+#[compio_macros::test]
+async fn create_dir_all() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(temp.path().join("file"), b"").unwrap();
+    let dir = Dir::open(temp.path()).await.unwrap();
+    for path in ["a/b/c", "a/b/c", "a/x/y", "d", ""] {
+        dir.create_dir_all(path).await.unwrap();
+        assert!(temp.path().join(path).is_dir());
+    }
+    for path in ["file", "file/a"] {
+        dir.create_dir_all(path).await.unwrap_err();
+    }
+    let path = temp.path().join("absolute").join("a");
+    dir.create_dir_all(&path).await.unwrap();
+    assert!(path.is_dir());
+}

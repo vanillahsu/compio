@@ -1,8 +1,11 @@
 //! OpCodes shared by both iour & polling driver
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use rustix::fs::*;
@@ -394,6 +397,71 @@ impl<S: AsFd> CreateDir<S> {
         mkdirat(self.dirfd.as_fd(), &self.path, self.mode)?;
 
         Ok(0)
+    }
+}
+
+/// Create a directory and all of its missing parents. It succeeds if the
+/// directory exists already.
+///
+/// It always runs in the thread pool. It stops before the next step after
+/// `abandoned` is set.
+pub struct CreateDirAll<S: AsFd> {
+    pub(crate) dirfd: S,
+    pub(crate) path: CString,
+    pub(crate) mode: Mode,
+    pub(crate) abandoned: Arc<AtomicBool>,
+}
+
+impl<S: AsFd> CreateDirAll<S> {
+    /// Create [`CreateDirAll`].
+    pub fn new(dirfd: S, path: CString, mode: Mode, abandoned: Arc<AtomicBool>) -> Self {
+        Self {
+            dirfd,
+            path,
+            mode,
+            abandoned,
+        }
+    }
+
+    pub(crate) fn call(&mut self) -> io::Result<usize> {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+        // The missing directories, the innermost one first.
+        let mut missing = vec![];
+        let mut path = Path::new(OsStr::from_bytes(self.path.as_bytes()));
+        while path != Path::new("") {
+            match self.create(path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                res => {
+                    res?;
+                    break;
+                }
+            }
+            missing.push(path);
+            path = path
+                .parent()
+                .ok_or_else(|| io::Error::other("failed to create whole tree"))?;
+        }
+        for path in missing.into_iter().rev() {
+            self.create(path)?;
+        }
+        Ok(0)
+    }
+
+    /// Create one directory if it doesn't exist.
+    fn create(&self, path: &Path) -> io::Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+
+        check_abandoned(&self.abandoned)?;
+        let path = path.as_os_str().as_bytes();
+        match mkdirat(self.dirfd.as_fd(), path, self.mode) {
+            Ok(()) => Ok(()),
+            Err(e) if e == rustix::io::Errno::NOENT => Err(e.into()),
+            Err(e) => match statat(self.dirfd.as_fd(), path, AtFlags::empty()) {
+                Ok(s) if FileType::from_raw_mode(s.st_mode as _).is_dir() => Ok(()),
+                _ => Err(e.into()),
+            },
+        }
     }
 }
 

@@ -15,6 +15,10 @@ impl<S: AsFd> OpCode for CreateDir<S> {
     type Control = ();
 }
 
+impl<S: AsFd> OpCode for CreateDirAll<S> {
+    type Control = ();
+}
+
 impl<S1: AsFd, S2: AsFd> OpCode for Rename<S1, S2> {
     type Control = ();
 }

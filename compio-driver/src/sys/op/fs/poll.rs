@@ -180,6 +180,18 @@ unsafe impl<T: IoBuf, S: AsFd> OpCode for WriteFile<T, S> {
     }
 }
 
+unsafe impl<S: AsFd> OpCode for CreateDirAll<S> {
+    type Control = ();
+
+    fn pre_submit(&mut self, _: &mut Self::Control) -> io::Result<Decision> {
+        Ok(Decision::blocking_write())
+    }
+
+    fn operate(&mut self, _: &mut Self::Control) -> Poll<io::Result<usize>> {
+        Poll::Ready(self.call())
+    }
+}
+
 unsafe impl<S: AsFd> OpCode for TruncateFile<S> {
     type Control = ();
 

@@ -6,7 +6,7 @@ use compio_driver::op::{CreateDir, CurrentDir, HardLink, Mode, Rename, Symlink, 
 
 #[cfg(dirfd)]
 use crate::File;
-use crate::path_string;
+use crate::{path_string, utils::whole};
 
 async fn unlink(path: impl AsRef<Path>, dir: bool) -> io::Result<()> {
     let path = path_string(path)?;
@@ -71,6 +71,15 @@ impl DirBuilder {
 
     pub async fn create(&self, path: &Path) -> io::Result<()> {
         self.create_impl(CurrentDir, path).await
+    }
+
+    pub async fn create_all(&self, path: &Path) -> io::Result<()> {
+        whole::create_dir_all(CurrentDir, path, self.mode).await
+    }
+
+    #[cfg(dirfd)]
+    pub async fn create_all_at(&self, dir: &File, path: &Path) -> io::Result<()> {
+        whole::create_dir_all(dir.to_shared_fd(), path, self.mode).await
     }
 
     #[cfg(dirfd)]

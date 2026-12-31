@@ -275,6 +275,66 @@ async fn create_all() {
     assert!(compio_fs::metadata(&new_dir).await.unwrap().is_dir());
 }
 
+/// The same results as of `std` for these paths.
+#[cfg(unix)]
+#[compio_macros::test]
+async fn create_all_like_std() {
+    let (ours, std) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    for dir in [ours.path(), std.path()] {
+        std::fs::create_dir(dir.join("dir")).unwrap();
+        std::fs::write(dir.join("file"), b"").unwrap();
+        std::os::unix::fs::symlink("dir", dir.join("link")).unwrap();
+        std::os::unix::fs::symlink("missing", dir.join("dangling")).unwrap();
+    }
+    for (path, ok) in [
+        ("", true),
+        ("dir", true),
+        ("dir/", true),
+        ("link", true),
+        ("link/a/b", true),
+        ("a", true),
+        ("b/c/d/e/f", true),
+        ("b/c/d/e/f", true),
+        ("b/c/x/y", true),
+        ("c//d/./e/", true),
+        ("dir/../d/e", true),
+        ("file", false),
+        ("file/a", false),
+        ("file/a/b", false),
+        ("dangling", false),
+        ("dangling/a", false),
+        ("a\0b", false),
+    ] {
+        let res = compio_fs::create_dir_all(ours.path().join(path)).await;
+        let expected = std::fs::create_dir_all(std.path().join(path));
+        assert_eq!(res.is_ok(), ok, "{path:?}: {res:?}");
+        assert_eq!(
+            res.map_err(|e| e.kind()),
+            expected.map_err(|e| e.kind()),
+            "{path:?}"
+        );
+        assert_eq!(
+            ours.path().join(path).is_dir(),
+            std.path().join(path).is_dir(),
+            "{path:?}"
+        );
+    }
+    compio_fs::create_dir_all("").await.unwrap();
+    compio_fs::create_dir_all("/").await.unwrap();
+}
+
+/// Several tasks may create the same directories.
+#[compio_macros::test]
+async fn create_all_at_once() {
+    let base_dir = tempfile::tempdir().unwrap();
+    for i in 0..20 {
+        let dir = base_dir.path().join(i.to_string()).join("a/b/c");
+        let tasks = (0..16).map(|j| compio_fs::create_dir_all(dir.join((j % 4).to_string())));
+        futures_util::future::try_join_all(tasks).await.unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 4);
+    }
+}
+
 #[compio_macros::test]
 async fn build_dir() {
     let base_dir = tempfile::tempdir().unwrap();
@@ -316,6 +376,26 @@ async fn build_dir_mode_read_only() {
             .permissions()
             .readonly()
     );
+}
+
+/// The parents have the same mode.
+#[cfg(unix)]
+#[compio_macros::test]
+async fn build_all_mode() {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    let base_dir = tempfile::tempdir().unwrap();
+    let parent = base_dir.path().join("a");
+    compio_fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(parent.join("b"))
+        .await
+        .unwrap();
+    for dir in [&parent, &parent.join("b")] {
+        let mode = std::fs::metadata(dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
 }
 
 #[compio_macros::test]

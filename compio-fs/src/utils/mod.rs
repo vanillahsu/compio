@@ -193,6 +193,10 @@ impl DirBuilder {
     }
 
     async fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        #[cfg(unix)]
+        if whole::is_supported() {
+            return self.inner.create_all(path).await;
+        }
         if path == Path::new("") {
             return Ok(());
         }
@@ -231,6 +235,10 @@ impl DirBuilder {
     async fn create_dir_all_at(&self, dir: &File, path: &Path) -> io::Result<()> {
         use crate::metadata_at;
 
+        #[cfg(unix)]
+        if whole::is_supported() {
+            return self.inner.create_all_at(dir, path).await;
+        }
         if path == Path::new("") {
             return Ok(());
         }
