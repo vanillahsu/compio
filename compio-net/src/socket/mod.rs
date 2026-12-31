@@ -167,6 +167,30 @@ impl Socket {
         })
     }
 
+    #[cfg(target_os = "freebsd")]
+    pub async fn send_file<F: AsFd + 'static>(
+        &self,
+        file: SharedFd<F>,
+        offset: u64,
+        len: usize,
+    ) -> io::Result<usize> {
+        use compio_driver::op::{Interest, PollOnce, SendFile};
+
+        // One call may go on as long as the peer reads, and it occupies a
+        // thread.
+        const MAX_LEN: usize = 1024 * 1024;
+
+        loop {
+            let op = SendFile::new(file.clone(), offset, self.to_shared_fd(), len.min(MAX_LEN));
+            match compio_runtime::submit(op).await.0 {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                res => return res,
+            }
+            let op = PollOnce::new(self.to_shared_fd(), Interest::Writable);
+            compio_runtime::submit(op).await.0?;
+        }
+    }
+
     pub fn peer_addr(&self) -> io::Result<SockAddr> {
         self.socket.peer_addr()
     }

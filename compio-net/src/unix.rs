@@ -304,6 +304,27 @@ impl UnixStream {
         (self.clone(), self)
     }
 
+    /// Sends a part of a file, from `offset` on, without copying it through the
+    /// user space. If the file is cached, this is faster than to read it and to
+    /// write the data, but many small files may need more CPU time.
+    ///
+    /// Returns the number of bytes sent, which may be less than `len`, and 0 if
+    /// `offset` is at the end of the file. The cursor of the file is not used.
+    ///
+    /// The kernel may refer to the file until the peer has received the data,
+    /// so the peer may see later changes of the file.
+    ///
+    /// Like a write, it may have sent some data if the future is dropped.
+    #[cfg(target_os = "freebsd")]
+    pub async fn send_file<F: std::os::fd::AsFd + 'static>(
+        &self,
+        file: &impl compio_driver::ToSharedFd<F>,
+        offset: u64,
+        len: usize,
+    ) -> io::Result<usize> {
+        self.inner.send_file(file.to_shared_fd(), offset, len).await
+    }
+
     /// Create [`PollFd`] from inner socket.
     pub fn to_poll_fd(&self) -> io::Result<PollFd<SocketWithState>> {
         self.inner.to_poll_fd()
