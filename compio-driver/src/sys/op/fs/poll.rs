@@ -50,7 +50,7 @@ unsafe impl<S: AsFd> OpCode for Unlink<S> {
     type Control = ();
 
     fn pre_submit(&mut self, _: &mut Self::Control) -> io::Result<Decision> {
-        Ok(Decision::Blocking)
+        Ok(Decision::blocking_write())
     }
 
     fn operate(&mut self, control: &mut Self::Control) -> Poll<io::Result<usize>> {
@@ -62,7 +62,7 @@ unsafe impl<S: AsFd> OpCode for CreateDir<S> {
     type Control = ();
 
     fn pre_submit(&mut self, _: &mut Self::Control) -> io::Result<Decision> {
-        Ok(Decision::Blocking)
+        Ok(Decision::blocking_write())
     }
 
     fn operate(&mut self, control: &mut Self::Control) -> Poll<io::Result<usize>> {
@@ -74,7 +74,7 @@ unsafe impl<S1: AsFd, S2: AsFd> OpCode for Rename<S1, S2> {
     type Control = ();
 
     fn pre_submit(&mut self, _: &mut Self::Control) -> io::Result<Decision> {
-        Ok(Decision::Blocking)
+        Ok(Decision::blocking_write())
     }
 
     fn operate(&mut self, control: &mut Self::Control) -> Poll<io::Result<usize>> {
@@ -86,7 +86,7 @@ unsafe impl<S: AsFd> OpCode for Symlink<S> {
     type Control = ();
 
     fn pre_submit(&mut self, _: &mut Self::Control) -> io::Result<Decision> {
-        Ok(Decision::Blocking)
+        Ok(Decision::blocking_write())
     }
 
     fn operate(&mut self, control: &mut Self::Control) -> Poll<io::Result<usize>> {
@@ -98,7 +98,7 @@ unsafe impl<S1: AsFd, S2: AsFd> OpCode for HardLink<S1, S2> {
     type Control = ();
 
     fn pre_submit(&mut self, _: &mut Self::Control) -> io::Result<Decision> {
-        Ok(Decision::Blocking)
+        Ok(Decision::blocking_write())
     }
 
     fn operate(&mut self, control: &mut Self::Control) -> Poll<io::Result<usize>> {
@@ -110,7 +110,7 @@ unsafe impl<S: AsFd> OpCode for OpenFile<S> {
     type Control = ();
 
     fn pre_submit(&mut self, _: &mut Self::Control) -> io::Result<Decision> {
-        Ok(Decision::Blocking)
+        Ok(Decision::blocking_read())
     }
 
     fn operate(&mut self, control: &mut Self::Control) -> Poll<io::Result<usize>> {
@@ -122,7 +122,7 @@ unsafe impl OpCode for CloseFile {
     type Control = ();
 
     fn pre_submit(&mut self, _: &mut Self::Control) -> io::Result<Decision> {
-        Ok(Decision::Blocking)
+        Ok(Decision::blocking_close())
     }
 
     fn operate(&mut self, control: &mut Self::Control) -> Poll<io::Result<usize>> {
@@ -135,7 +135,7 @@ unsafe impl<T: IoBufMut> OpCode for GetXattr<T> {
     type Control = ();
 
     fn pre_submit(&mut self, _: &mut Self::Control) -> io::Result<Decision> {
-        Ok(Decision::Blocking)
+        Ok(Decision::blocking_read())
     }
 
     fn operate(&mut self, control: &mut Self::Control) -> Poll<io::Result<usize>> {
@@ -148,7 +148,7 @@ unsafe impl<S: AsFd, T: IoBufMut> OpCode for FGetXattr<S, T> {
     type Control = ();
 
     fn pre_submit(&mut self, _: &mut Self::Control) -> io::Result<Decision> {
-        Ok(Decision::Blocking)
+        Ok(Decision::blocking_read())
     }
 
     fn operate(&mut self, control: &mut Self::Control) -> Poll<io::Result<usize>> {
@@ -184,7 +184,7 @@ unsafe impl<S: AsFd> OpCode for TruncateFile<S> {
     type Control = ();
 
     fn pre_submit(&mut self, _: &mut Self::Control) -> io::Result<Decision> {
-        Ok(Decision::Blocking)
+        Ok(Decision::blocking_write())
     }
 
     fn operate(&mut self, _: &mut Self::Control) -> Poll<io::Result<usize>> {
@@ -214,7 +214,7 @@ unsafe impl<S: AsFd> OpCode for FileStat<S> {
     type Control = ();
 
     fn pre_submit(&mut self, _: &mut Self::Control) -> io::Result<Decision> {
-        Ok(Decision::Blocking)
+        Ok(Decision::blocking_read())
     }
 
     fn operate(&mut self, _: &mut Self::Control) -> Poll<io::Result<usize>> {
@@ -248,7 +248,7 @@ unsafe impl<S: AsFd> OpCode for PathStat<S> {
     type Control = ();
 
     fn pre_submit(&mut self, _: &mut Self::Control) -> io::Result<Decision> {
-        Ok(Decision::Blocking)
+        Ok(Decision::blocking_read())
     }
 
     fn operate(&mut self, _: &mut Self::Control) -> Poll<io::Result<usize>> {

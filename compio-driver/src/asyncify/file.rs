@@ -1,6 +1,8 @@
-//! The jobs which read or write a whole file.
+//! The jobs which open, close or look up files, change directories, or read or
+//! write a whole file. The ones which may take long anyway, such as `fsync`,
+//! are not among them.
 //!
-//! They are short if the file is cached, and then most of their time is the
+//! They are short if the data is cached, and then most of their time is the
 //! handoff between the threads. It is much cheaper if a few threads take one
 //! job after another than if each job wakes up another thread, and the threads
 //! compete for the queue and the file system.
@@ -25,12 +27,17 @@ const READERS: usize = 4;
 const WRITERS: usize = 8;
 
 /// A read which takes longer than this has probably waited for the disk, or the
-/// file is so large that the handoff doesn't matter.
-const SLOW_READ: Duration = Duration::from_micros(100);
+/// file is so large that the handoff doesn't matter. The metadata of a file may
+/// come from a fast disk in less than 100 us.
+const SLOW_READ: Duration = Duration::from_micros(20);
 
-/// The number of threads added by a slow read. A fast one removes one, so the
-/// limit grows as long as more than a quarter of them is slow.
-const GROW: usize = 3;
+/// A slow read adds one thread for each of these intervals it took, and a fast
+/// one, which usually takes about as long, removes one. So the limit grows as
+/// long as the threads spend more than about half of their time waiting, even
+/// if most of the jobs are fast.
+const GROW_INTERVAL: Duration = Duration::from_micros(4);
+/// The maximum number of threads added by one read.
+const MAX_GROW: usize = 64;
 
 /// How often the watcher looks for stuck threads. They are found after one to
 /// two intervals.
@@ -49,10 +56,15 @@ const MAX_JOBS_IN_A_ROW: usize = 64;
 /// it is more expensive.
 const SPIN_TIME: Duration = Duration::from_micros(4);
 
-/// What a job does with the file.
+/// What a job does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FileAccess {
+    /// It reads a whole file or metadata, or opens (or creates) or closes a
+    /// file.
     Read,
+    /// It writes a whole file, truncates one, or changes a directory. Many of
+    /// these at the same time wait for each other, for example if ZFS renames
+    /// files.
     Write,
 }
 
@@ -113,6 +125,23 @@ impl State {
             1 => self.previous -= 1,
             _ => self.stuck -= 1,
         }
+    }
+
+    /// Adjust the limit to a job which took `elapsed`. Returns whether it was a
+    /// slow read.
+    fn adjust(&mut self, access: FileAccess, elapsed: Duration) -> bool {
+        // If the writes are slow, they compete with each other, and more
+        // threads make it worse. Only the watcher replaces the ones which take
+        // several milliseconds.
+        let slow = access == FileAccess::Read && elapsed > SLOW_READ;
+        if !slow {
+            self.limit = (self.limit - 1).max(access.min_limit());
+        } else if !self.jobs.is_empty() {
+            let grow = elapsed.as_nanos() / GROW_INTERVAL.as_nanos();
+            let grow = usize::try_from(grow).unwrap_or(MAX_GROW).min(MAX_GROW);
+            self.limit = self.limit.saturating_add(grow).min(self.max_threads);
+        }
+        slow
     }
 
     fn next_epoch(&mut self) {
@@ -266,18 +295,7 @@ impl Queue {
                 state.looking -= 1;
             }
 
-            let mut slow = false;
-            if let Some(elapsed) = elapsed {
-                // If the writes are slow, they compete with each other, and
-                // more threads make it worse. Only the watcher replaces the
-                // ones which take several milliseconds.
-                slow = self.access == FileAccess::Read && elapsed > SLOW_READ;
-                if !slow {
-                    state.limit = (state.limit - 1).max(self.access.min_limit());
-                } else if !state.jobs.is_empty() {
-                    state.limit = state.limit.saturating_add(GROW).min(self.workers.limit);
-                }
-            }
+            let slow = elapsed.is_some_and(|elapsed| state.adjust(self.access, elapsed));
             // All jobs fail if there's no thread for them. If nobody looks for
             // stuck threads, the others have to do the remaining jobs.
             if worker.is_ok()
@@ -365,6 +383,10 @@ impl Queue {
     /// `false` if the pool has no more threads.
     fn look_for_stuck(self: &Arc<Self>) -> bool {
         let mut state = self.lock();
+        if self.access == FileAccess::Read && !state.jobs.is_empty() {
+            // There may be many more of them in the queue.
+            state.limit = (state.limit + state.previous).min(state.max_threads);
+        }
         state.next_epoch();
         let available = state.threads() < self.workers.limit;
         self.start(state);
@@ -460,8 +482,28 @@ mod tests {
             let (_pool, files) = queues(256, WATCH_INTERVAL);
             let (_release, _starts) = submit_blocked(&files, access, 40);
             finish_one(&files, access);
-            assert!(files.queue(access).lock().stuck >= 40 - access.min_limit());
+            assert!(files.queue(access).lock().stuck >= access.min_limit());
         }
+    }
+
+    /// More of them are replaced each time if there are many.
+    #[test]
+    fn many_stuck() {
+        let (_pool, files) = queues(256, NEVER);
+        let (release, starts) = submit_blocked(&files, Read, 200);
+        let mut expected = READERS;
+        for _ in 0..5 {
+            for _ in 0..expected {
+                starts.recv_timeout(TIMEOUT).unwrap();
+            }
+            assert!(starts.recv_timeout(Duration::from_millis(5)).is_err());
+            // They are stuck after the second time.
+            files.read.look_for_stuck();
+            files.read.look_for_stuck();
+            expected *= 2;
+        }
+        drop(release);
+        wait_idle(&files.read);
     }
 
     /// The stuck threads don't slow down the others, and are not kept.
@@ -612,6 +654,38 @@ mod tests {
                 files.queue(access).lock().limit == min
             });
         }
+    }
+
+    /// A few slow reads among many fast ones need more threads, too, because
+    /// they take most of the time.
+    #[test]
+    fn mixed() {
+        const FAST: Duration = Duration::from_micros(4);
+        const SLOW: Duration = Duration::from_micros(120);
+        let (_pool, files) = queues(256, NEVER);
+        let limit = |access: FileAccess, fast: usize, slow: Duration| {
+            let mut state = files.queue(access).lock();
+            state.jobs.push_back(Box::new(|_| ()));
+            state.limit = access.min_limit();
+            for _ in 0..100 {
+                assert_eq!(state.adjust(access, slow), access == Read);
+                for _ in 0..fast {
+                    assert!(!state.adjust(access, FAST));
+                }
+            }
+            state.jobs.clear();
+            state.limit
+        };
+        assert_eq!(limit(Read, 100, SLOW), READERS);
+        assert!(limit(Read, 15, SLOW) > 200);
+        // A single read which takes very long doesn't matter much.
+        assert_eq!(limit(Read, 100, Duration::from_secs(1)), READERS);
+        assert_eq!(limit(Write, 0, SLOW), WRITERS);
+
+        // No more threads are needed if nothing waits.
+        let mut state = files.read.lock();
+        assert!(state.adjust(Read, SLOW));
+        assert_eq!(state.limit, READERS);
     }
 
     /// The threads may be about to leave when a job is submitted.

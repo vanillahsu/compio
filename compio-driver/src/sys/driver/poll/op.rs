@@ -15,7 +15,21 @@ pub enum OpType {
 /// Used by [`Decision::BlockingFile`].
 #[doc(hidden)]
 #[derive(Debug)]
-pub struct FileJob(pub(crate) FileAccess);
+pub struct FileJob {
+    pub(crate) access: FileAccess,
+    /// Perform it even if it is cancelled.
+    pub(crate) always: bool,
+}
+
+impl FileJob {
+    pub(super) fn operate(&self) -> fn(&mut RawOp<dyn crate::Carry>) -> io::Result<usize> {
+        if self.always {
+            operate_blocking
+        } else {
+            operate_file
+        }
+    }
+}
 
 /// Result of [`OpCode::pre_submit`].
 #[derive(Debug)]
@@ -32,7 +46,8 @@ pub enum Decision {
     TryInOrder(WaitArg),
     /// Blocking operation, needs to be spawned in another thread
     Blocking,
-    /// The same as [`Decision::Blocking`], but it reads or writes a whole file.
+    /// The same as [`Decision::Blocking`], but it accesses the file system, and
+    /// isn't performed any more if it is cancelled before.
     #[doc(hidden)]
     BlockingFile(FileJob),
     /// AIO operation, needs to be spawned to the kernel.
@@ -41,12 +56,21 @@ pub enum Decision {
 }
 
 impl Decision {
+    fn blocking_file(access: FileAccess, always: bool) -> Self {
+        Self::BlockingFile(FileJob { access, always })
+    }
+
     pub(crate) fn blocking_read() -> Self {
-        Self::BlockingFile(FileJob(FileAccess::Read))
+        Self::blocking_file(FileAccess::Read, false)
     }
 
     pub(crate) fn blocking_write() -> Self {
-        Self::BlockingFile(FileJob(FileAccess::Write))
+        Self::blocking_file(FileAccess::Write, false)
+    }
+
+    /// For the operations which release something.
+    pub(crate) fn blocking_close() -> Self {
+        Self::blocking_file(FileAccess::Read, true)
     }
 }
 
@@ -56,6 +80,16 @@ pub(super) fn operate_blocking(op: &mut RawOp<dyn crate::Carry>) -> io::Result<u
         Poll::Pending => unreachable!("this operation is not non-blocking"),
         Poll::Ready(res) => res,
     }
+}
+
+/// The same as [`operate_blocking`], unless the operation is given up already.
+/// It may have waited for a while, and could for example truncate a file which
+/// has been written since then.
+fn operate_file(op: &mut RawOp<dyn crate::Carry>) -> io::Result<usize> {
+    if op.is_cancelled() {
+        return Err(io::Error::from_raw_os_error(libc::ECANCELED));
+    }
+    operate_blocking(op)
 }
 
 /// Meta of polling operations.

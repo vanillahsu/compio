@@ -680,8 +680,8 @@ impl Driver {
                 self.push_blocking(key);
                 Poll::Pending
             }
-            Decision::BlockingFile(FileJob(access)) => {
-                self.pool.submit_file(access, key, operate_blocking);
+            Decision::BlockingFile(job) => {
+                self.pool.submit_file(job.access, key, job.operate());
                 Poll::Pending
             }
             #[cfg(aio)]

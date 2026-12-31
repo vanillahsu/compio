@@ -7,6 +7,7 @@ use std::{
     mem::{self, ManuallyDrop, MaybeUninit},
     ops::{Deref, DerefMut},
     ptr,
+    sync::atomic::{AtomicBool, Ordering},
     task::Waker,
 };
 
@@ -33,8 +34,9 @@ pub(crate) struct RawOp<M: ?Sized> {
     // windows. An invariant on IOCP driver is that `RawOp` pointer is the same
     // as `OVERLAPPED` pointer.
     extra: Extra,
-    // The cancelled flag indicates the op has been cancelled.
-    cancelled: bool,
+    // The cancelled flag indicates the op has been cancelled. A job of the
+    // thread pool may read it at the same time.
+    cancelled: AtomicBool,
     result: PushEntry<Option<Waker>, io::Result<usize>>,
     pub(crate) carrier: M,
 }
@@ -46,6 +48,11 @@ impl<C: ?Sized> RawOp<C> {
 
     pub fn extra_mut(&mut self) -> &mut Extra {
         &mut self.extra
+    }
+
+    /// Whether the op has been cancelled.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
     }
 
     #[cfg(io_uring)]
@@ -236,7 +243,7 @@ impl ErasedKey {
         let mut inner = unsafe {
             let ptr = inner.borrow_unchecked().as_mut_ptr();
             (&raw mut (*ptr).extra).write(extra);
-            (&raw mut (*ptr).cancelled).write(false);
+            (&raw mut (*ptr).cancelled).write(AtomicBool::new(false));
             (&raw mut (*ptr).result).write(PushEntry::Pending(None));
             (&raw mut (*ptr).carrier).write(Carrier::new(op, driver_ty));
             // `MaybeUninit` has the same layout.
@@ -314,8 +321,7 @@ impl ErasedKey {
 
     /// Set the `cancelled` flag, returning whether it was already cancelled.
     pub(crate) fn set_cancelled(&self) -> bool {
-        let mut op = self.borrow();
-        mem::replace(&mut op.cancelled, true)
+        self.borrow().cancelled.swap(true, Ordering::Relaxed)
     }
 
     /// Whether the op is completed.

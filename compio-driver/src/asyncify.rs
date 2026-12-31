@@ -404,8 +404,8 @@ impl AsyncifyPool<CompletionQueue> {
         self.queue(Box::new(self.job(key, operate)));
     }
 
-    /// The same as [`AsyncifyPool::submit`] for an operation which reads or
-    /// writes a whole file.
+    /// The same as [`AsyncifyPool::submit`] for an operation which accesses the
+    /// file system.
     #[cfg(polling)]
     pub(crate) fn submit_file(
         &self,

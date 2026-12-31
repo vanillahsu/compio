@@ -167,6 +167,78 @@ async fn write_after_dropped() {
     assert!(replaced < 20, "{replaced} of 200 are replaced");
 }
 
+/// The other operations are not performed any more either if they are given up
+/// while they wait for a thread.
+#[cfg(unix)]
+#[test]
+fn abandoned_in_queue() {
+    use std::{
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+            mpsc,
+        },
+        time::Duration,
+    };
+
+    use compio_driver::ProactorBuilder;
+    use compio_fs::File;
+    use futures_util::FutureExt;
+
+    const THREADS: usize = 20;
+    let mut proactor = ProactorBuilder::new();
+    proactor.thread_pool_limit(THREADS);
+    let runtime = compio_runtime::Runtime::builder()
+        .with_proactor(proactor)
+        .build()
+        .unwrap();
+    if !runtime.driver_type().is_polling() {
+        return;
+    }
+    runtime.block_on(async {
+        let temp = tempfile::tempdir().unwrap();
+        let [file, other, dir] = ["file", "other", "dir"].map(|name| temp.path().join(name));
+        std::fs::write(&file, b"data").unwrap();
+        std::fs::write(&other, b"data").unwrap();
+
+        // Occupy all threads until the sender is dropped.
+        let started = Arc::new(AtomicUsize::new(0));
+        let (release, blocked) = mpsc::channel::<()>();
+        let blocked = Arc::new(Mutex::new(blocked));
+        let busy: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let (started, blocked) = (started.clone(), blocked.clone());
+                compio_runtime::spawn_blocking(move || {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    _ = blocked.lock().unwrap().recv();
+                })
+            })
+            .collect();
+        while started.load(Ordering::SeqCst) < THREADS {
+            compio_runtime::time::sleep(Duration::from_millis(1)).await;
+        }
+
+        assert!(File::create(&file).now_or_never().is_none());
+        assert!(compio_fs::remove_file(&other).now_or_never().is_none());
+        assert!(
+            compio_fs::create_dir_all(dir.join("a"))
+                .now_or_never()
+                .is_none()
+        );
+        drop(release);
+        for job in busy {
+            job.await.unwrap();
+        }
+        // These are queued after them.
+        for _ in 0..100 {
+            compio_fs::metadata(&file).await.unwrap();
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), b"data");
+        assert!(other.exists());
+        assert!(!dir.exists());
+    });
+}
+
 /// A file which isn't a regular one may block.
 #[cfg(unix)]
 #[compio_macros::test]
@@ -397,5 +469,40 @@ async fn read_beside_named_pipes() {
         .open(&pipe)
         .unwrap();
     std::thread::sleep(Duration::from_millis(50));
+    res.unwrap();
+}
+
+/// The same for the other operations when files are opened.
+#[cfg(unix)]
+#[compio_macros::test]
+async fn metadata_beside_named_pipes() {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt, time::Duration};
+
+    let temp = tempfile::tempdir().unwrap();
+    let (pipe, file) = (temp.path().join("pipe"), temp.path().join("file"));
+    let path = CString::new(pipe.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+
+    let waiting: Vec<_> = (0..20)
+        .map(|_| compio_runtime::spawn(compio_fs::File::open(pipe.clone())))
+        .collect();
+    let others = async {
+        for _ in 0..50 {
+            compio_fs::File::create(&file).await.unwrap();
+            assert!(compio_fs::metadata(&file).await.unwrap().is_file());
+            compio_fs::remove_file(&file).await.unwrap();
+        }
+    };
+    let res = compio_runtime::time::timeout(Duration::from_secs(10), others).await;
+    // The files are opened when there's a writer.
+    let writer = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&pipe)
+        .unwrap();
+    for file in waiting {
+        file.await.unwrap().unwrap();
+    }
+    drop(writer);
     res.unwrap();
 }
